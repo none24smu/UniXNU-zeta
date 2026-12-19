@@ -71,6 +71,7 @@ extern unsigned int unixnu_dwc3_backlog(void) __attribute__((weak_import));
 extern volatile uint64_t unixnu_dwc3_received_dropped __attribute__((weak_import));
 // ZetaShellIo.cpp.
 extern int zeta_hid_power_key(void) __attribute__((weak_import));
+extern int zeta_adsp_shell(int argc, char **argv) __attribute__((weak_import));   /* ZetaAdsp.c */
 extern int zeta_shell_ioreg(const char *root, unsigned depth) __attribute__((weak_import));
 extern int zeta_shell_props(const char *name, unsigned index) __attribute__((weak_import));
 // UniXNU ArmCpu (patches/drivers/ArmCpu-12377-smp-start.patch).
@@ -618,6 +619,7 @@ static void help(void) {
         "ioreg [name|class] [depth] I/O Registry service plane",
         "props <name|class> [index] properties of a registry entry",
         "smc <fid> [x1 x2 x3]       one firmware/hypervisor call (hvc! exists but resets the Duo 2)",
+        "adsp [1..9|keep|stop|status] ADSP bring-up + battery manager (firmware in /private/var/tmp/)",
         "cpu off|on <1..7>          power a core down or back up",
         "smp [1..7]                 start one queued core | counts",
         "on <n> <command>           run a command on core n | regs: this core's timer registers",
@@ -705,6 +707,10 @@ static int run(char *text) {
     // smc vendor calls. "hvc!" still makes the call.
     if (!strcmp(c, "hvc")) {zeta_shell_line("hvc resets the Duo 2 (sh3-v1); use smc, or hvc! to call anyway"); return EPERM;}
     if ((!strcmp(c, "smc") || !strcmp(c, "hvc!")) && argc >= 2) return firmware_call(c[0] == 'h', argc, argv);
+    if (!strcmp(c, "adsp")) {
+        if (!zeta_adsp_shell) {zeta_shell_line("adsp: ZetaAdsp is not in this kernel"); return ENOTSUP;}
+        return zeta_adsp_shell(argc, argv);
+    }
     if (!strcmp(c, "cpu") && argc >= 3) return cpu_command(argv[1], argv[2]);
     if (!strcmp(c, "on") && argc >= 3) return on_cpu(argc, argv);
     if (!strcmp(c, "smp")) return smp_command(argc, argv);

@@ -110,6 +110,13 @@ SHELL = ROOT / 'kits/zeta/ZetaShell.c'
 SHELL_IO = ROOT / 'kits/zeta/ZetaShellIo.cpp'
 shell = OUT / 'ZetaShell.o'
 shell_io = OUT / 'ZetaShellIo.o'
+# The ADSP bring-up and its battery manager (kits/zeta/ZetaAdsp.c with ZetaAdspPlatform.inc/ZetaAdspLink.inc, ZetaBattery.c: BSD
+# units like the shell; ZetaBatteryIo.cpp: the IOPMPowerSource), ported from GuoTailor/mip ci-battery.patch (xnu-12377.121.6). The
+# shell's "adsp" command runs it (a weak reference: a kernel without it still links). Diagnostics like the shell: a unit that does not
+# compile is left out with its errors in the build log.
+ADSP = ROOT / 'kits/zeta/ZetaAdsp.c'
+BATTERY = ROOT / 'kits/zeta/ZetaBattery.c'
+BATTERY_IO = ROOT / 'kits/zeta/ZetaBatteryIo.cpp'
 # kern_exec.c's forced include (the kernel configuration: CONFIG_DTRACE, which the lock headers of sys/proc.h check) goes back
 # in for it; the kit units above are built without it.
 bsd_prefix = [value for at, value in enumerate(c_record['arguments'][1:]) if c_record['arguments'][at] == '-include']
@@ -122,13 +129,19 @@ shell_objects = []
 for unit, obj, name, extra, base, cwd in (
         (SHELL, shell, 'ZetaShell', ['-I', c_record['directory']] + [part for value in bsd_prefix for part in ('-include', value)],
          c_command, c_record['directory']),
-        (SHELL_IO, shell_io, 'ZetaShellIo', [], None, None)):
+        (SHELL_IO, shell_io, 'ZetaShellIo', [], None, None),
+        (ADSP, OUT / 'ZetaAdsp.o', 'ZetaAdsp', ['-I', c_record['directory'], '-I', str(ROOT / 'kits/zeta')] +
+         [part for value in bsd_prefix for part in ('-include', value)], c_command, c_record['directory']),
+        (BATTERY, OUT / 'ZetaBattery.o', 'ZetaBattery', ['-I', c_record['directory'], '-I', str(ROOT / 'kits/zeta')] +
+         [part for value in bsd_prefix for part in ('-include', value)], c_command, c_record['directory']),
+        (BATTERY_IO, OUT / 'ZetaBatteryIo.o', 'ZetaBatteryIo', ['-I', str(ROOT / 'kits/zeta')], None, None)):
     if compile_unit(unit, obj, name, extra, base=base, check=False, cwd=cwd):
         shell_objects.append(str(obj))
         print('zeta shell: compiled ' + name)
     else:
         errors = [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line]
         print('zeta shell: NOT compiled ' + name + ':\n  ' + '\n  '.join(errors[:20]))
+
 # The board's patches to the upstream submodules (kits/zeta/<module>-*.patch, in name order) apply to a copy: the submodules
 # are not ours to change. NativeAdreno-16k-vm.patch: xnu-12377 keeps 16 KiB VM pages over the 4 KiB granule.
 # ArmSmmu4K-fault-slot.patch: the Adreno SMMU's free stream slots fault with non-zero attribute fields.

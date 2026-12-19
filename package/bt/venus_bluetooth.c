@@ -607,8 +607,9 @@ static void bluetooth_worker(void *argument, wait_result_t result) {
     thread_terminate(current_thread());
 }
 #endif
+extern unsigned zeta_hw_flags(void) __attribute__((weak_import));   /* ZetaHardware.c: zhw bits 4..6 */
 void venus_bluetooth_init(void) {
-    uint32_t mode = 0;
+    uint32_t mode = zeta_hw_flags ? (zeta_hw_flags() >> 4) & 7 : 0;
     PE_parse_boot_argn("vbt", &mode, sizeof(mode));
 #ifndef VENUS_BLUETOOTH_HOST_TEST
     if (mode == 6) {

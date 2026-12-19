@@ -12,6 +12,14 @@
  *                      hpnv10.bXX, bt-address (6 bytes). 3..5 run before Wi-Fi (they refuse while WLAN_EN is up), 6 after it.
  *   offline-volume-keys=1 (HidInputProbe.cpp, started by itself with offline-power-key=1)
  *
+ * zhw=<n> turns them on in one short argument (the boot-args line is limited to 1023 bytes and the running image uses 1013):
+ *   bit 0 (1)  ADSP + battery, as zeta-adsp=1
+ *   bit 1 (2)  Wi-Fi with mip's verified runtime profile, as hakiospcie_wifi=24 hakiospcie_runtime=1 hakiospcie_dma_verified=1
+ *              wifi_board_cap=0 wifi_mem_real=1 wifi_board_elf=1 wifi_grant=1 wifi_fw=amss.bin (the Duo's image)
+ *   bit 2 (4)  power key + volume keys, as offline-power-key=1 offline-volume-keys=1
+ *   bits 4..6  Bluetooth mode, as vbt=<mode>
+ * so zhw=87 (0x57) is everything with the Bluetooth LE scan. Any of the long arguments, when given, wins over zhw.
+ *
  * wifi_early=1 (mip's knob) claims the radio's low DMA windows from zeta_hardware_start(), at IOKit start, before userland.
  * The firmware is on the Data volume, so this waits for it (at most zeta-hw-wait seconds, default 600) on its
  * own thread, started from zeta_shell_start(). Shell: "hw" reports what was started.
@@ -66,12 +74,28 @@ zeta_hw_file(const char *path)
 	return true;
 }
 
+/* zhw=<n>, see the header; read by the Wi-Fi, Bluetooth and HID units too (weakly) */
+unsigned zeta_hw_flags(void);
+unsigned
+zeta_hw_flags(void)
+{
+	static unsigned flags = ~0u;
+	if (flags == ~0u) {
+		unsigned value = 0;
+		PE_parse_boot_argn("zhw", &value, sizeof(value));
+		flags = value;
+	}
+	return flags;
+}
+
 static void
 zeta_hw_thread(void *parameter, wait_result_t result)
 {
 	(void)parameter;
 	(void)result;
-	unsigned adsp = 0, wifi = 0, bt = 0, wait = 600;
+	const unsigned zhw = zeta_hw_flags();
+	unsigned adsp = zhw & 1, wifi = (zhw & 2) ? 24 : 0, bt = (zhw >> 4) & 7, wait = 600;
+	printf("zeta-hw: zhw=%#x\n", zhw);
 	PE_parse_boot_argn("vbt", &bt, sizeof(bt));
 	PE_parse_boot_argn("zeta-adsp", &adsp, sizeof(adsp));
 	PE_parse_boot_argn("hakiospcie_wifi", &wifi, sizeof(wifi));

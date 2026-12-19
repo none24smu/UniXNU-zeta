@@ -241,9 +241,26 @@ hakiospcie_wifi_init_early(void)
     wifi_early_call = false;
 }
 
+#if defined(ZETA_WIFI)
+extern unsigned zeta_hw_flags(void) __attribute__((weak_import));   /* ZetaHardware.c */
+/* zhw bit 1: mip's verified runtime profile without its eight boot-args (zeta's line is full); explicit ones still win */
+static bool zeta_wifi_profile(void) { return zeta_hw_flags != NULL && (zeta_hw_flags() & 2) != 0; }
+#endif
 void hakiospcie_wifi_init(void) {
     unsigned mode = 0;
     bool have = PE_parse_boot_argn("hakiospcie_wifi", &mode, sizeof(mode));
+#if defined(ZETA_WIFI)
+    if (!have && zeta_wifi_profile()) {
+        have = true;
+        mode = 24;
+        wifi_board_cap = 0;
+        wifi_mem_real = 1;
+        wifi_board_elf = 1;
+        wifi_grant = 1;
+        strlcpy(wifi_fw, "amss.bin", sizeof(wifi_fw));
+        hakiospcie_tl("wifi-pcie: zhw profile (mode 24, runtime, dma_verified, board_elf, grant, wifi_fw=amss.bin)\n");
+    }
+#endif
     PE_parse_boot_argn("wifi_early", &wifi_early, sizeof(wifi_early));
     printf("wifi-pcie: init entered; the argument says %s %u\n", have ? "yes" : "no", mode);
     if (!have || !mode) { return; }
@@ -257,6 +274,9 @@ void hakiospcie_wifi_init(void) {
     }
     if (mode >= 17) {
         unsigned guard_verified = 0;
+#if defined(ZETA_WIFI)
+        if (zeta_wifi_profile()) guard_verified = 1;
+#endif
         PE_parse_boot_argn("hakiospcie_dma_verified", &guard_verified, sizeof(guard_verified));
         if (guard_verified != 1) {
             hakiospcie_tl("wifi-pcie: firmware probe requires verified endpoint guard evidence\n");
@@ -265,6 +285,9 @@ void hakiospcie_wifi_init(void) {
     }
     if (mode >= 2) {
         unsigned touch = 0, gpu = 0, cpu = 0, runtime = 0;
+#if defined(ZETA_WIFI)
+        if (zeta_wifi_profile()) runtime = 1;
+#endif
         PE_parse_boot_argn("touchscreen", &touch, sizeof(touch));
         PE_parse_boot_argn("gpu", &gpu, sizeof(gpu));
         PE_parse_boot_argn("cpufreq", &cpu, sizeof(cpu));

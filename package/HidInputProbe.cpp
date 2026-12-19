@@ -485,8 +485,10 @@ void powerPoll(OSObject *, IOTimerEventSource *source) {
 // Resolve the PON APID once (APID map at 0xc440900, PPID in bits 8..19; sid 0
 // peripheral 0x13 -> PON base 0x1300), map its 0xe600000+0x80*apid channel and
 // start a 40 ms poll on the HID work-loop. Degrades to a log line on any failure.
+extern "C" unsigned zeta_hw_flags(void) __attribute__((weak_import)); // ZetaHardware.c: zhw bit 2 = both keys
+static bool zhwKeys() {return zeta_hw_flags && (zeta_hw_flags() & 4);}
 static void startPowerKey(IOService *device) {
-    if (!bootArg("offline-power-key")) return;
+    if (!bootArg("offline-power-key") && !zhwKeys()) return;
     const unsigned ppid = 0u << 8 | 0x1310 >> 8; // 0x13
     const uint64_t mphys = 0xc440900ull, mfirst = mphys & ~(uint64_t)page_mask;
     const vm_size_t msize = (vm_size_t)(((mphys + 0x800 + page_mask) & ~(uint64_t)page_mask) - mfirst);
@@ -501,7 +503,7 @@ static void startPowerKey(IOService *device) {
         if (e && ((e >> 8) & 0xfff) == volPpid && volApid < 0) volApid = (int)n;
     }
     ml_io_unmap(mbase, msize);
-    if (bootArg("offline-volume-keys")) {
+    if (bootArg("offline-volume-keys") || zhwKeys()) {
         if (volApid < 0) IOLog("zeta-hid: volume keys: no APID for PM8350 GPIO 6\n");
         else {
             const uint64_t vphys = 0xe600000ull + 0x80 * (unsigned)volApid, vfirst = vphys & ~(uint64_t)page_mask;

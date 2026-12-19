@@ -1,6 +1,9 @@
 # SM8350 sibling-port fixes wired into zeta (2026-12-18)
 
-Every piece is off unless its boot-arg is given, so one kernel carries all of them. Firmware is the Duo's own, copied to
+Every piece is off unless its boot-arg is given, so one kernel carries all of them. The boot-args line is limited to 1023
+bytes and the running image already uses 1013, so `zhw=<n>` turns them on in one argument: bit 0 ADSP + battery, bit 1
+Wi-Fi with mip's whole verified profile below (and `wifi_fw=amss.bin`), bit 2 power + volume keys, bits 4..6 the
+Bluetooth mode. `zhw=87` is everything with the Bluetooth LE scan; a long argument, when given, wins over zhw. Firmware is the Duo's own, copied to
 `/private/var/tmp/` on a running boot with `scripts/zeta-push-firmware.sh <stage dir>` (sources: SD2Firmware `dsp_a`
 image/adsp.*, `modem_a` image/{amss,amss20,m3,regdb}.bin + bdwlan.elf, `bluetooth_a` image/hpbtfw10.tlv + hpnv10.*).
 

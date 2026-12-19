@@ -5,7 +5,7 @@
  * gave them under other names (bsd/dev/star/hakios.wifi_glue.c, annibale_image.c, annibale_input.c,
  * osfmk/arm64/gic_v3_irq.c, loader_return.c), re-wired to this kernel:
  *
- *   hakios_image_file / annibale_image_file   firmware from /private/var/tmp/<name> (amss.bin, m3.bin,
+ *   hakios_image_file / annibale_image_file   firmware from /private/var/ngpu/firmware/<name> (amss.bin, m3.bin,
  *                                              bdwlan.elf, regdb.bin, board-2.bin; the Duo's own from
  *                                              SD2Firmware modem_a), read whole once and kept
  *   hakios_log / loader_log_line / annibale_tl the USB log (printf)
@@ -33,7 +33,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ZETA_WIFI_FW_DIR "/private/var/tmp/"
+#define ZETA_WIFI_FW_DIR "/private/var/ngpu/firmware/"
 #define ZETA_WIFI_FILES  16
 #define ZETA_WIFI_FILE_MAX (16u << 20)
 

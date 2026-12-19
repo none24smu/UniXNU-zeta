@@ -11,7 +11,7 @@
  * at pil_adsp_region + (paddr - lowest), as Linux's qcom_mdt_load does.
  *
  * Zeta wiring: the kernel shell runs it ("adsp [N]", "adsp stop"; kits/zeta/ZetaShell.c), the
- * firmware is read from /private/var/tmp/ (put there from SD2Firmware modem_a image/adsp.*),
+ * firmware is read from /private/var/ngpu/firmware/ (put there from SD2Firmware modem_a image/adsp.*),
  * and charger writes are off unless asked for (batt_sdp_ma defaults to 0 here, not mars' 900).
  *
  * On SM8350 the audio DSP (LPASS ADSP) also runs the battery's and the charger's management:
@@ -79,7 +79,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern uint64_t kvtophys(vm_offset_t va);
 extern kern_return_t thread_terminate(thread_t thread);
-#define ZETA_ADSP_FW_DIR        "/private/var/tmp/"   /* exists on iOS; the shell cannot mkdir outside /private/var/ngpu */
+#define ZETA_ADSP_FW_DIR        "/private/var/ngpu/firmware/"   /* on Data, survives reboots; the shell can mkdir and put here */
 static const uint8_t *zeta_adsp_firmware(const char *name, uint64_t *size);
 static void zeta_adsp_firmware_release(void);
 

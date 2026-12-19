@@ -3,12 +3,12 @@
  * its own boot-arg so one image can carry all of them and any one can be left off:
  *
  *   zeta-adsp=1        ADSP (TrustZone PAS, SMEM/SMP2P/GLINK) + pmic_glink battery manager (ZetaAdsp.c, from
- *                      GuoTailor/mip ci-battery.patch). Firmware: /private/var/tmp/adsp.mdt + adsp.b00..b26.
+ *                      GuoTailor/mip ci-battery.patch). Firmware: /private/var/ngpu/firmware/adsp.mdt + adsp.b00..b26.
  *   hakiospcie_wifi=24 QCA6490 Wi-Fi on PCIe0 (wifi/, from mip ci-wifi.patch; with mip's hakiospcie_runtime=1
  *                      hakiospcie_dma_verified=1 wifi_board_cap=0 wifi_mem_real=1 wifi_board_elf=1 wifi_grant=1).
- *                      Firmware: /private/var/tmp/amss.bin, m3.bin, bdwlan.elf, regdb.bin.
+ *                      Firmware: /private/var/ngpu/firmware/amss.bin, m3.bin, bdwlan.elf, regdb.bin.
  *   vbt=<3..6>         QCA6490 Bluetooth on QUP SE13 (bt/, from ouou12138/hackios-venus, re-pinned from venus's SE18): 3 identify,
- *                      4 + RAM patch/NVM, 5 + passive LE scan, 6 hand to the native stack. Firmware: /private/var/tmp/hpbtfw10.tlv,
+ *                      4 + RAM patch/NVM, 5 + passive LE scan, 6 hand to the native stack. Firmware: /private/var/ngpu/firmware/hpbtfw10.tlv,
  *                      hpnv10.bXX, bt-address (6 bytes). 3..5 run before Wi-Fi (they refuse while WLAN_EN is up), 6 after it.
  *   offline-volume-keys=1 (HidInputProbe.cpp, started by itself with offline-power-key=1)
  *
@@ -54,8 +54,8 @@ zeta_hw_bluetooth(void)
 {
 	if (venus_bluetooth_init == NULL) {
 		zeta_hw_bt = "not built";
-	} else if (!zeta_hw_file("/private/var/tmp/hpbtfw10.tlv")) {
-		zeta_hw_bt = "no /private/var/tmp/hpbtfw10.tlv";
+	} else if (!zeta_hw_file("/private/var/ngpu/firmware/hpbtfw10.tlv")) {
+		zeta_hw_bt = "no /private/var/ngpu/firmware/hpbtfw10.tlv";
 	} else {
 		venus_bluetooth_init();     /* vbt= picks the mode; 6 runs on its own thread */
 		zeta_hw_bt = "started";
@@ -101,19 +101,20 @@ zeta_hw_thread(void *parameter, wait_result_t result)
 	PE_parse_boot_argn("hakiospcie_wifi", &wifi, sizeof(wifi));
 	PE_parse_boot_argn("zeta-hw-wait", &wait, sizeof(wait));
 
-	/* the Data volume (and /private/var/tmp on it) */
+	/* the firmware lives on the Data volume (/private/var/tmp is emptied at boot, and the root
+	 * filesystem has its own /private/var before Data mounts): wait for the directory itself */
 	unsigned waited = 0;
-	while (!zeta_hw_file("/private/var/tmp") && waited < wait) {
+	while (!zeta_hw_file("/private/var/ngpu/firmware") && waited < wait) {
 		IOSleep(2000);
 		waited += 2;
 	}
-	printf("zeta-hw: /private/var/tmp %s after %u s\n", waited < wait ? "ready" : "still missing", waited);
+	printf("zeta-hw: /private/var/ngpu/firmware %s after %u s\n", waited < wait ? "ready" : "still missing", waited);
 
 	if (adsp) {
 		if (zeta_adsp_shell == NULL) {
 			zeta_hw_adsp = "not built";
-		} else if (!zeta_hw_file("/private/var/tmp/adsp.mdt")) {
-			zeta_hw_adsp = "no /private/var/tmp/adsp.mdt";
+		} else if (!zeta_hw_file("/private/var/ngpu/firmware/adsp.mdt")) {
+			zeta_hw_adsp = "no /private/var/ngpu/firmware/adsp.mdt";
 		} else {
 			char a0[] = "adsp";
 			char *argv[] = {a0, NULL};
@@ -128,7 +129,7 @@ zeta_hw_thread(void *parameter, wait_result_t result)
 		if (hakiospcie_wifi_init == NULL || hakios_net_init == NULL || zeta_wifi_firmware_present == NULL) {
 			zeta_hw_wifi = "not built";
 		} else if (!zeta_wifi_firmware_present()) {
-			zeta_hw_wifi = "no /private/var/tmp/amss.bin + m3.bin";
+			zeta_hw_wifi = "no /private/var/ngpu/firmware/amss.bin + m3.bin";
 		} else {
 			if (zeta_wifi_publish_wlan_node != NULL) {
 				zeta_wifi_publish_wlan_node();

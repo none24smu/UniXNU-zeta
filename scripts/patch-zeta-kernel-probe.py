@@ -104,10 +104,14 @@ def prepare(kernel, output, reset_delay=0, stage='entry', reset_after=None,
             name, kind, section, _, value = struct.unpack_from('<IBBHQ', data, symoff+index*16)
             end = strings.find(0, name) if name < strsize else -1
             if end >= 0 and kind & 0xEE == 0x0E and section:
-                symbols.setdefault(bytes(strings[name:end]).decode('utf-8', errors='replace'), []).append(value)
+                symbols.setdefault(bytes(strings[name:end]).decode('utf-8', errors='replace'), []).append((value, kind & 1))
 
     def symbol(name):
         values = symbols.get(name, [])
+        if len(values) > 1:
+            # a linked-in object's private copy (ath11k.o keeps its own printf as a local) does not count
+            values = [entry for entry in values if entry[1]]
+        values = [value for value, _ in values]
         if len(values) != 1:
             raise ValueError(f'Require one defined {name} symbol')
         return values[0]
@@ -130,7 +134,7 @@ def prepare(kernel, output, reset_delay=0, stage='entry', reset_after=None,
     if reset_after:
         stage = 'call'
         low = symbol(function)
-        high = min(value for values in symbols.values() for value in values if value > low)
+        high = min(value for values in symbols.values() for value, _ in values if value > low)
         callee = symbol(reset_after)
         matches = []
         for va in range(low, high, 4):
@@ -146,7 +150,7 @@ def prepare(kernel, output, reset_delay=0, stage='entry', reset_after=None,
         site_va = matches[occurrence-1]
     elif stage == 'function-offset':
         low = symbol(function)
-        high = min(value for values in symbols.values() for value in values if value > low)
+        high = min(value for values in symbols.values() for value, _ in values if value > low)
         if instruction_offset is None or expected_instruction is None or instruction_offset < 0 or instruction_offset % 4:
             raise ValueError('Function-offset requires an aligned offset and exact expected instruction word')
         site_va = low + instruction_offset
@@ -154,7 +158,7 @@ def prepare(kernel, output, reset_delay=0, stage='entry', reset_after=None,
             raise ValueError('Selected instruction does not match the reviewed function disassembly')
     elif stage == 'function-return':
         low = symbol(function)
-        high = min(value for values in symbols.values() for value in values if value > low)
+        high = min(value for values in symbols.values() for value, _ in values if value > low)
         returns = [va for va in range(low, high, 4)
                    if struct.unpack_from('<I', data, file_offset(va, 4))[0] == 0xD65F03C0]
         if len(returns) != 1:
@@ -605,7 +609,7 @@ ufs_format:
         # call the original ml_processor_register with all four arguments.
         # ml_processor_info.log_id is offset 0x6c in XNU 12377 ARM64 headers.
         start = symbol('__ZN6ArmCpu5startEP9IOService')
-        end = min(value for values in symbols.values() for value in values if value > start)
+        end = min(value for values in symbols.values() for value, _ in values if value > start)
         register = symbol('_ml_processor_register')
         matches = []
         for address in range(start, end, 4):

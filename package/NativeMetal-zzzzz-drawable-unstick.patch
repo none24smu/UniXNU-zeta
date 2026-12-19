@@ -1,0 +1,87 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index 90cba57..f79181f 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -10,11 +10,14 @@
+ #import <Foundation/Foundation.h>
+ #import <objc/runtime.h>
+ #include <atomic>
++#include <mutex>
+ #include <pthread.h>
+ #include <dlfcn.h>
+ #include <unistd.h>
+ #include <pwd.h>
+ #include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <sys/sysctl.h>
+ #include <objc/message.h>
+ #include "NativeAdrenoUserTest.h"
+ #include "NativeMetalBridgePhase.h"
+@@ -260,6 +263,47 @@ static void countDelegateUpdates(Class c) {
+         return ^(id self, id link, id update) {++gLinkUpdates; ((void (*)(id, SEL, id, id))original)(self, selector, link, update);};
+     });
+ }
++// CAMetalLayer drawable unstick, from HackiOS (oosexgang/hakios-xnu-kernel 2d101f8, graphics/arcturus/runtime/ArcturusEngineCA.m, iOS 27.2 on
++// the same xnu-12377): a layer with its three drawables all held can block -nextDrawable until CAImageQueueCollect_ lets a superseded
++// image go, which it does at the layer's next flush; a frame that never comes ends in a watchdog abort (0x8badf00d) or black frames.
++// When a -nextDrawable call has been blocked 400 ms or more, toggling the layer's textureUsage through its public setter (and back) makes
++// the layer flush its queue and the call return. At most once a second; boot-arg m2v_unstick=0 turns it off. Not in backboardd, whose
++// layers are the render server's own.
++static std::atomic<uint64_t> gDrawableSince, gUnstuck;
++static std::mutex gDrawableLock;
++static __weak id gDrawableLayer;
++static uint64_t drawableMicroseconds(uint64_t ticks) {
++    static mach_timebase_info_data_t base;
++    if (!base.denom) mach_timebase_info(&base);
++    return ticks * base.numer / base.denom / 1000;
++}
++static void drawableTick() {
++    static uint64_t last;
++    const uint64_t since = gDrawableSince.load(), now = mach_absolute_time();
++    if (!since || now <= since) return;
++    const uint64_t blocked = drawableMicroseconds(now - since) / 1000;
++    if (blocked < 400 || (last && drawableMicroseconds(now - last) < 1000000)) return;
++    id layer;
++    {std::lock_guard<std::mutex> hold(gDrawableLock); layer = gDrawableLayer;}
++    const SEL get = sel_registerName("textureUsage"), set = sel_registerName("setTextureUsage:");
++    if (!layer || ![layer respondsToSelector:get] || ![layer respondsToSelector:set]) return;
++    last = now;
++    const NSUInteger usage = ((NSUInteger (*)(id, SEL))objc_msgSend)(layer, get);
++    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(layer, set, usage ^ 0x10 /* MTLTextureUsagePixelFormatView */);
++    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(layer, set, usage);
++    const uint64_t n = ++gUnstuck;
++    if (n <= 8 || n % 32 == 0) NSLog(@"NativeAdrenoMetal: drawables: unstick #%llu after %llu ms", (unsigned long long)n, (unsigned long long)blocked);
++}
++static void startDrawableUnstick() {
++    if (!strcmp(getprogname(), "backboardd")) return;
++    char args[1024] = "";
++    size_t size = sizeof args - 1;
++    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 && strstr(args, "m2v_unstick=0")) return;
++    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
++    dispatch_source_set_event_handler(timer, ^{drawableTick();});
++    dispatch_resume(timer);
++}
+ static void countDisplayLinks() {
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+@@ -280,8 +324,18 @@ static void countDisplayLinks() {
+             return ^(id self, id delegate) {countDelegateUpdates(object_getClass(delegate)); ((void (*)(id, SEL, id))original)(self, selector, delegate);};
+         });
+         replaceMethod((Class)objc_getClass("CAMetalLayer"), "nextDrawable", ^id(IMP original, SEL selector) {
+-            return ^id(id self) {++gNextDrawables; id drawable = ((id (*)(id, SEL))original)(self, selector); if (!drawable) ++gNilDrawables; return drawable;};
++            return ^id(id self) {
++                ++gNextDrawables;
++                uint64_t none = 0;
++                const bool mine = gDrawableSince.compare_exchange_strong(none, mach_absolute_time());
++                {std::lock_guard<std::mutex> hold(gDrawableLock); gDrawableLayer = self;}
++                id drawable = ((id (*)(id, SEL))original)(self, selector);
++                if (mine) gDrawableSince = 0;
++                if (!drawable) ++gNilDrawables;
++                return drawable;
++            };
+         });
++        startDrawableUnstick();
+         Class drawable = (Class)objc_getClass("CAMetalDrawable");
+         replaceMethod(drawable, "present", ^id(IMP original, SEL selector) {
+             return ^(id self) {++gPresents; ((void (*)(id, SEL))original)(self, selector);};

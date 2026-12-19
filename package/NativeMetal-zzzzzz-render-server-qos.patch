@@ -1,0 +1,31 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index c5f38b5..83844b9 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -15,6 +15,7 @@
+ #include <atomic>
+ #include <mutex>
+ #include <pthread.h>
++#include <pthread/qos.h>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -1199,10 +1200,18 @@ static void completed(void *context) {
+  [commandBuffer finish];
+ }
+ 
++static const bool gIsRenderServer=!strcmp(getprogname(),"backboardd");
+ @implementation NBQueue
+ NB_ON_METAL_BASE
+ - (void)dealloc {nmb_queue_release(_handle);}
+ - (id<MTLCommandBuffer>)commandBuffer {
++ // HackiOS (oosexgang/hakios-xnu-kernel 0988e7a, Arcturus -initWithHakiosQueue:): in the render server, the threads that make command
++ // buffers are CoreAnimation's frame work and run user-interactive, once per thread; a default-QoS encoder lets ordinary app work
++ // preempt the compositor's frame on a busy core.
++ if(gIsRenderServer){
++  static __thread bool qosSet;
++  if(!qosSet){qosSet=true;pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);}
++ }
+  NmbCommandBuffer *handle=nmb_command_buffer_new(_handle);
+  if(!handle){NBLOG(@"native-metal: commandBuffer refused: %@",lastError());return nil;}
+  NBCommandBuffer *commandBuffer=[[NBCommandBuffer alloc] initWithNBQueue:self];

@@ -192,6 +192,9 @@ u_char kdb_active;
 bool scheduler_stopped;
 _Bool lse_supported;				/* (atomics the plain way) */
 uintptr_t *__start_set_pcpu, *__stop_set_pcpu;	/* (the bounds of a section of per-processor data: there is none) */
+/* <sys/pcpu.h> also names both ends at the assembler level (__GLOBL), which on Mach-O is a reference to the
+ * unprefixed symbols; they are the same empty point, inside ath11k.o, so mk-ath11k.sh finds nothing undefined. */
+__asm__(".data\n.p2align 3\n.globl __start_set_pcpu\n.globl __stop_set_pcpu\n__start_set_pcpu:\n__stop_set_pcpu:\n.quad 0\n.text\n");
 
 void
 local_bh_disable(void)

@@ -28,6 +28,7 @@
 #include <sys/random.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>   /* xnu-12377: kmem_alloc and KMA_* (mip patched vm_kern.h to include it) */
 #include "hakiospcie_mhi_protocol.h"
 
 extern int hakios_log(const char *format, ...) __printflike(1, 2);

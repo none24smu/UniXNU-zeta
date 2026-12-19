@@ -35,6 +35,7 @@
 #include <sys/systm.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>   /* xnu-12377: kmem_alloc and KMA_* (mip patched vm_kern.h to include it) */
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */

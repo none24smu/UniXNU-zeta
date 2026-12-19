@@ -27,6 +27,8 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
+#include <sys/vnode_internal.h>   /* vnode_size, as kern_exec.c includes it */
+#include <sys/sysctl.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -273,3 +275,6 @@ gic_v3_spi_count(uint32_t intid)
 {
 	return armcpu_spi_count != NULL ? armcpu_spi_count(intid) : 0;
 }
+
+/* mip's star_platform_stubs.c: the node hakios.sta.c hangs kern.annibale.wifi_awdl_listen on */
+SYSCTL_NODE(_kern, OID_AUTO, annibale, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "SM8350 sibling-port (mip) Wi-Fi controls");

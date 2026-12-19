@@ -61,10 +61,12 @@
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>     /* xnu-12377: kmem_alloc and KMA_* moved here (mip patched vm_kern.h to include it) */
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/vnode.h>
+#include <sys/vnode_internal.h> /* vnode_size, as kern_exec.c includes it */
 #include <sys/uio.h>
 #include <sys/systm.h>
 #include "ZetaBattery.h"

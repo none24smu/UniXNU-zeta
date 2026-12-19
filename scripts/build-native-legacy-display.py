@@ -141,7 +141,7 @@ for unit, obj, name, extra, base, cwd in (
         print('zeta shell: compiled ' + name)
     else:
         errors = [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line]
-        print('zeta shell: NOT compiled ' + name + ':\n  ' + '\n  '.join(errors[:20]))
+        print('zeta shell: NOT compiled ' + name + ':\n  ' + '\n  '.join(errors))
 
 # ZetaHardware.c starts the ported hardware by boot-arg once the Data volume is up (zeta_shell_start calls it, weakly).
 # The QCA6490 Wi-Fi kit (kits/zeta/wifi) is GuoTailor/mip's ci-wifi.patch stack (Mi 11 Pro, SM8350, xnu-12377.121.6): its BSD
@@ -173,7 +173,7 @@ for unit in ('hakios.wifi_pcie.c', 'hakios.radio_pcie.c', 'hakios.lx_pcie.c', 'h
     else:
         wifi_ok = False
         print('zeta wifi: NOT compiled ' + unit + ':\n  ' + '\n  '.join(
-            [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line][:20]))
+            [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line]))
 if wifi_ok:
     ath11k_build = OUT / 'ath11k-build'
     result = subprocess.run(['bash', str(ROOT / 'scripts/mk-ath11k.sh')], cwd=ROOT, capture_output=True, text=True, timeout=3600,
@@ -201,7 +201,7 @@ if wifi_ok:
                               check=False, cwd=c_record['directory'])
         if not ok:
             print('zeta bt: NOT compiled ' + unit + ':\n  ' + '\n  '.join(
-                [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line][:20]))
+                [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line]))
             bt_objects = None
             break
         bt_objects.append(str(obj))
@@ -303,6 +303,31 @@ for _ in range(struct.unpack_from('<I', data, 16)[0]):
     cursor += size
 if deployment != (2, 26 << 16):
     raise SystemExit(f'NativeLegacyDisplay.o: expected an iOS 26 deployment, not {deployment}')
+# A kit that did not compile leaves ZetaShell/ZetaHardware's entry points undefined, and the kernel link has no weak imports to
+# fall back on, so each missing one gets a stub that says so (the kernel still builds; "hw" and the log show what is absent).
+KIT_ENTRIES = {
+    'zeta_adsp_shell': ('int', '(int argc, char **argv)', '(void)argc; (void)argv; printf("adsp: ZetaAdsp is not in this kernel\\n"); return 45;'),
+    'hakios_net_init': ('void', '(void)', ''),
+    'hakiospcie_wifi_init': ('void', '(void)', 'printf("zeta-hw: the Wi-Fi kit is not in this kernel\\n");'),
+    'hakiospcie_wifi_init_early': ('void', '(void)', ''),
+    'zeta_wifi_firmware_present': ('_Bool', '(void)', 'printf("zeta-hw: the Wi-Fi kit is not in this kernel\\n"); return 0;'),
+    'zeta_wifi_publish_wlan_node': ('void', '(void)', ''),
+    'venus_bluetooth_init': ('void', '(void)', 'printf("zeta-hw: the Bluetooth kit is not in this kernel\\n");'),
+}
+defined = set()
+for obj in shell_objects:
+    listing = subprocess.run(['xcrun', 'nm', '-gU', obj], capture_output=True, text=True, timeout=60).stdout
+    defined |= {line.split()[-1] for line in listing.splitlines() if line.strip()}
+missing_entries = [name for name in KIT_ENTRIES if '_' + name not in defined]
+if missing_entries:
+    stub = OUT / 'ZetaKitStubs.c'
+    stub.write_text('extern int printf(const char *, ...);\n' + ''.join(
+        '%s %s%s { %s }\n' % (KIT_ENTRIES[name][0], name, KIT_ENTRIES[name][1], KIT_ENTRIES[name][2]) for name in missing_entries))
+    if compile_unit(stub, OUT / 'ZetaKitStubs.o', 'ZetaKitStubs', bsd_extra, base=c_command, check=False, cwd=c_record['directory']):
+        shell_objects.append(str(OUT / 'ZetaKitStubs.o'))
+        print('zeta kits: stubbed ' + ' '.join(missing_entries))
+    else:
+        print('zeta kits: NOT compiled ZetaKitStubs:\n  ' + (OUT / 'ZetaKitStubs.log').read_text(errors='replace')[-2000:])
 archive = OUT / 'libNativeLegacyDisplay.a'
 archive.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'ar', 'rcs', str(archive), str(destination), str(keystore), str(cpufreq), str(hid), str(dsi), str(touch), str(gpupower), str(presenter), *shell_objects, *map(str, adreno_objects), str(events_late)],

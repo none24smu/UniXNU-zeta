@@ -14,6 +14,7 @@ command shell on the USB log, kits/zeta/ZetaShell.c and ZetaShellIo.cpp.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -142,6 +143,71 @@ for unit, obj, name, extra, base, cwd in (
         errors = [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line]
         print('zeta shell: NOT compiled ' + name + ':\n  ' + '\n  '.join(errors[:20]))
 
+# ZetaHardware.c starts the ported hardware by boot-arg once the Data volume is up (zeta_shell_start calls it, weakly).
+# The QCA6490 Wi-Fi kit (kits/zeta/wifi) is GuoTailor/mip's ci-wifi.patch stack (Mi 11 Pro, SM8350, xnu-12377.121.6): its BSD
+# units as mip built them in bsd/dev/star (kern_exec.c's flags, -DZETA_WIFI=1 opens its platform gates, and mip's CI
+# -Wno-implicit-function-declaration), hakios.wlan.cpp and zeta_wifi_node.cpp as IOKit units, then scripts/mk-ath11k.sh's
+# out/ath11k.o (Linux 7.0.14 ath11k on FreeBSD 15.1 LinuxKPI, HAKIOS_PCIE=1). All or none: the units call each other, and a
+# kernel without them still links (ZetaHardware references them weakly). ath11k.o is optional: zeta_wifi_glue.c has weak lx_*.
+bsd_extra = ['-I', c_record['directory']] + [part for value in bsd_prefix for part in ('-include', value)]
+HARDWARE = ROOT / 'kits/zeta/ZetaHardware.c'
+if compile_unit(HARDWARE, OUT / 'ZetaHardware.o', 'ZetaHardware', bsd_extra, base=c_command, check=False, cwd=c_record['directory']):
+    shell_objects.append(str(OUT / 'ZetaHardware.o'))
+    print('zeta shell: compiled ZetaHardware')
+else:
+    print('zeta shell: NOT compiled ZetaHardware:\n  ' + '\n  '.join(
+        line for line in (OUT / 'ZetaHardware.log').read_text(errors='replace').splitlines() if 'error' in line))
+WIFI = ROOT / 'kits/zeta/wifi'
+wifi_objects, wifi_ok = [], True
+for unit in ('hakios.wifi_pcie.c', 'hakios.radio_pcie.c', 'hakios.lx_pcie.c', 'hakios.qmi.c', 'hakios.sta.c',
+             'hakios.apple80211.c', 'hakios.net.c', 'zeta_wifi_glue.c', 'hakios.wlan.cpp', 'zeta_wifi_node.cpp'):
+    name = 'wifi-' + unit.rsplit('.', 1)[0].replace('.', '_')
+    obj = OUT / (name + '.o')
+    if unit.endswith('.cpp'):
+        ok = compile_unit(WIFI / unit, obj, name, ['-I', str(WIFI)], check=False)
+    else:
+        ok = compile_unit(WIFI / unit, obj, name, bsd_extra + ['-I', str(WIFI), '-DZETA_WIFI=1',
+                          '-Wno-implicit-function-declaration'], base=c_command, check=False, cwd=c_record['directory'])
+    if ok:
+        wifi_objects.append(str(obj))
+    else:
+        wifi_ok = False
+        print('zeta wifi: NOT compiled ' + unit + ':\n  ' + '\n  '.join(
+            [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line][:20]))
+if wifi_ok:
+    ath11k_build = OUT / 'ath11k-build'
+    result = subprocess.run(['bash', str(ROOT / 'scripts/mk-ath11k.sh')], cwd=ROOT, capture_output=True, text=True, timeout=3600,
+                            env=dict(os.environ, HAKIOS_PCIE='1', ATH11K_BUILD=str(ath11k_build),
+                                     ATH11K_LX=str(WIFI / 'lx'), HAKIOS_SYS=str(WIFI / 'sys')))
+    (OUT / 'mk-ath11k.log').write_text(result.stdout + result.stderr)
+    if result.returncode == 0 and (ath11k_build / 'out/ath11k.o').is_file():
+        wifi_objects.append(str(ath11k_build / 'out/ath11k.o'))
+        print('zeta wifi: ath11k.o linked in: ' + result.stdout.strip().splitlines()[-1])
+    else:
+        print('zeta wifi: ath11k.o NOT built (radio starts, the driver stays a stub):\n' + (result.stdout + result.stderr)[-3000:])
+    shell_objects += wifi_objects
+    print('zeta wifi: %d objects' % len(wifi_objects))
+    # QCA6490 Bluetooth (kits/zeta/bt: ouou12138/hackios-venus venus_bluetooth.c re-pinned to the Duo's SE13, VenusBluetooth.cpp, and
+    # zeta_bt_glue.c onto the Wi-Fi kit's firmware reader and rail votes): only with the Wi-Fi kit, all or none.
+    BT = ROOT / 'kits/zeta/bt'
+    bt_objects = []
+    for unit in ('venus_bluetooth.c', 'zeta_bt_glue.c', 'VenusBluetooth.cpp'):
+        name = 'bt-' + unit.rsplit('.', 1)[0]
+        obj = OUT / (name + '.o')
+        if unit.endswith('.cpp'):
+            ok = compile_unit(BT / unit, obj, name, ['-I', str(BT)], check=False)
+        else:
+            ok = compile_unit(BT / unit, obj, name, bsd_extra + ['-I', str(BT), '-Wno-implicit-function-declaration'], base=c_command,
+                              check=False, cwd=c_record['directory'])
+        if not ok:
+            print('zeta bt: NOT compiled ' + unit + ':\n  ' + '\n  '.join(
+                [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line][:20]))
+            bt_objects = None
+            break
+        bt_objects.append(str(obj))
+    if bt_objects:
+        shell_objects += bt_objects
+        print('zeta bt: %d objects' % len(bt_objects))
 # The board's patches to the upstream submodules (kits/zeta/<module>-*.patch, in name order) apply to a copy: the submodules
 # are not ours to change. NativeAdreno-16k-vm.patch: xnu-12377 keeps 16 KiB VM pages over the 4 KiB granule.
 # ArmSmmu4K-fault-slot.patch: the Adreno SMMU's free stream slots fault with non-zero attribute fields.

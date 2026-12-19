@@ -72,6 +72,8 @@ extern volatile uint64_t unixnu_dwc3_received_dropped __attribute__((weak_import
 // ZetaShellIo.cpp.
 extern int zeta_hid_power_key(void) __attribute__((weak_import));
 extern int zeta_adsp_shell(int argc, char **argv) __attribute__((weak_import));   /* ZetaAdsp.c */
+extern int zeta_hardware_shell(int argc, char **argv) __attribute__((weak_import)); /* ZetaHardware.c */
+extern void zeta_hardware_start(void) __attribute__((weak_import));
 extern int zeta_shell_ioreg(const char *root, unsigned depth) __attribute__((weak_import));
 extern int zeta_shell_props(const char *name, unsigned index) __attribute__((weak_import));
 // UniXNU ArmCpu (patches/drivers/ArmCpu-12377-smp-start.patch).
@@ -620,6 +622,7 @@ static void help(void) {
         "props <name|class> [index] properties of a registry entry",
         "smc <fid> [x1 x2 x3]       one firmware/hypervisor call (hvc! exists but resets the Duo 2)",
         "adsp [1..9|keep|stop|status] ADSP bring-up + battery manager (firmware in /private/var/tmp/)",
+        "hw                         what ZetaHardware started at boot (zeta-adsp=1, hakiospcie_wifi=24, vbt=)",
         "cpu off|on <1..7>          power a core down or back up",
         "smp [1..7]                 start one queued core | counts",
         "on <n> <command>           run a command on core n | regs: this core's timer registers",
@@ -707,6 +710,10 @@ static int run(char *text) {
     // smc vendor calls. "hvc!" still makes the call.
     if (!strcmp(c, "hvc")) {zeta_shell_line("hvc resets the Duo 2 (sh3-v1); use smc, or hvc! to call anyway"); return EPERM;}
     if ((!strcmp(c, "smc") || !strcmp(c, "hvc!")) && argc >= 2) return firmware_call(c[0] == 'h', argc, argv);
+    if (!strcmp(c, "hw")) {
+        if (!zeta_hardware_shell) {zeta_shell_line("hw: ZetaHardware is not in this kernel"); return ENOTSUP;}
+        return zeta_hardware_shell(argc, argv);
+    }
     if (!strcmp(c, "adsp")) {
         if (!zeta_adsp_shell) {zeta_shell_line("adsp: ZetaAdsp is not in this kernel"); return ENOTSUP;}
         return zeta_adsp_shell(argc, argv);
@@ -780,6 +787,7 @@ static void wdog_pet_thread(void *parameter, wait_result_t result) {
 }
 
 void zeta_shell_start(void) {
+    if (zeta_hardware_start) zeta_hardware_start(); // ADSP/battery and Wi-Fi by boot-arg, once the Data volume is up
     unsigned pet = 0;
     if (PE_parse_boot_argn("zeta-wdog-pet", &pet, sizeof pet) && pet) {
         thread_t petter = THREAD_NULL;

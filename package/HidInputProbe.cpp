@@ -83,7 +83,11 @@ const uint8_t kDescriptor[] = {
     // Consumer Power, report 4: the existing event driver delivers a short power-key press to backboardd.
     0x85,0x04,0x05,0x0c,0x09,0x30,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x01,0x81,0x02,
-    0x75,0x07,0x95,0x01,0x81,0x03,0xc0
+    0x75,0x07,0x95,0x01,0x81,0x03,
+    // Consumer Volume Increment (bit 0) / Volume Decrement (bit 1), report 5: held state, so a held key repeats in backboardd.
+    0x85,0x05,0x05,0x0c,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
+    0x75,0x01,0x95,0x02,0x81,0x02,
+    0x75,0x06,0x95,0x01,0x81,0x03,0xc0
 };
 // NativeHidInput's report 3: ten-finger Touch Screen collection (Tip Switch, Confidence, Contact Identifier, X, Y per finger, then
 // Contact Count). 0x47 is Confidence: IOHIDEventDriver::createDigitizerTransducerEventForReport (KDK 25F84) makes a finger with
@@ -269,6 +273,10 @@ IOReturn sendPower(bool down) {
     const uint8_t report[] = {4, static_cast<uint8_t>(down ? 1 : 0)};
     return sendReport(gDevice, report, sizeof(report));
 }
+IOReturn sendVolume(uint8_t bits) {  // bit 0 up, bit 1 down
+    const uint8_t report[] = {5, static_cast<uint8_t>(bits & 3)};
+    return sendReport(gDevice, report, sizeof(report));
+}
 
 // The IOHIDEventDriver below this device, if one has attached.
 IORegistryEntry *eventDriverBelow(IORegistryEntry *parent, unsigned depth) {
@@ -400,6 +408,14 @@ extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 
 static volatile uint32_t *gPonChannel; // the PON APID's observer channel, mapped once
 static vm_offset_t gPonBase; static vm_size_t gPonSize;
+// Volume keys (stock dtbo "Surface Duo2 MP"): Volume Down is PMK8350 PON RESIN, the same STATUS byte as the power key (gen3 PON,
+// Linux pm8941-pwrkey.c: PON_GEN3_KPDPWR_N_SET bit 7, PON_GEN3_RESIN_N_SET bit 6); Volume Up is gpio-keys on PM8350 (sid 1) GPIO 6,
+// peripheral 0x8d00, active low with pinctrl key_vol_up_default (input, pull-up, VIN1); its input level is RT_STS 0x8d10 bit 0
+// (Linux pinctrl-spmi-gpio.c pmic_gpio_get). offline-volume-keys=1 turns them on (with offline-power-key=1, whose poll reads them).
+static volatile uint32_t *gVolUpChannel; static vm_offset_t gVolUpBase; static vm_size_t gVolUpSize;
+static bool gVolumeKeys;
+static uint8_t gVolumeSent, gVolumeCandidate; static unsigned gVolumeSamples;
+volatile uint32_t zeta_hid_volume_stats[4]; // reports sent, last state sent, last result, last raw (up level | resin << 8)
 static IOTimerEventSource *gPowerTimer;
 
 // The host bridge's debounce: arm on a stable release, fire once on the next
@@ -417,23 +433,52 @@ struct ZetaButton {
 };
 static ZetaButton gPowerButton;
 
-// One SPMI v5 EXT_READL of PMK8350 PON STATUS (sid 0, address 0x1310): -1 on a
-// bus error, else the byte (bit 0x80 = key down).
-static int ponReadStatus() {
-    if (!gPonChannel) return -1;
-    gPonChannel[0] = 1u << 27 | (0x1310 & 0xff) << 4 | 0; // EXT_READL, one byte
+// One SPMI v5 EXT_READL of one byte at an APID's observer channel: -1 on a bus error, else the byte.
+static int spmiReadByte(volatile uint32_t *channel, unsigned address) {
+    if (!channel) return -1;
+    channel[0] = 1u << 27 | (address & 0xff) << 4 | 0; // EXT_READL, one byte
     __asm__ volatile("dsb sy" ::: "memory");
     uint32_t status = 0;
     const uint64_t deadline = counterNow() + (gFrequency ? gFrequency / 500 : 0); // ~2 ms
-    while (!((status = gPonChannel[2]) & 1) && counterNow() < deadline) {}
+    while (!((status = channel[2]) & 1) && counterNow() < deadline) {}
     if ((status & 0xf) != 1) return -1;
-    return (int)(gPonChannel[6] & 0xff);
+    return (int)(channel[6] & 0xff);
+}
+// PMK8350 PON STATUS (sid 0, address 0x1310): bit 0x80 = power key down, bit 0x40 = Volume Down (RESIN).
+static int ponReadStatus() {return spmiReadByte(gPonChannel, 0x1310);}
+
+// Held-state volume keys, sent on each debounced change (two equal 40 ms samples) while the event driver is attached.
+// HakiOS buttons.c's rule: a key held when its peripheral stops answering is let go after a second of failed reads, so a failed
+// bus never leaves a volume run to its end.
+static unsigned gVolumeFailures;
+static void volumeRelease() {
+    if (!gVolumeSent || !eventDriverBelow(gDevice, 4)) return;
+    gVolumeSent = 0; gVolumeCandidate = 0;
+    zeta_hid_volume_stats[2] = (uint32_t)sendVolume(0);
+    IOLog("zeta-hid: volume released after failed reads: %#x\n", zeta_hid_volume_stats[2]);
+}
+static void volumePoll(int pon) {
+    if (!gVolumeKeys) return;
+    const int up = pon < 0 ? -1 : spmiReadByte(gVolUpChannel, 0x8d10);
+    if (up < 0) {if (++gVolumeFailures == 25) volumeRelease(); return;}   // 25 x 40 ms
+    gVolumeFailures = 0;
+    zeta_hid_volume_stats[3] = (uint32_t)(up & 0xff) | (uint32_t)(pon & 0xff) << 8;
+    const uint8_t bits = (uint8_t)((!(up & 1) ? 1 : 0) | ((pon & 0x40) ? 2 : 0));
+    if (bits != gVolumeCandidate) {gVolumeCandidate = bits; gVolumeSamples = 1; return;}
+    if (++gVolumeSamples < 2 || bits == gVolumeSent || !eventDriverBelow(gDevice, 4)) return;
+    gVolumeSent = bits;
+    zeta_hid_volume_stats[2] = (uint32_t)sendVolume(bits);
+    zeta_hid_volume_stats[1] = bits;
+    zeta_hid_volume_stats[0] = zeta_hid_volume_stats[0] + 1;
+    IOLog("zeta-hid: volume %s%s%s: %#x\n", bits & 1 ? "up" : "", bits == 3 ? "+" : "", bits & 2 ? "down" : bits ? "" : "released",
+          zeta_hid_volume_stats[2]);
 }
 
 void powerPoll(OSObject *, IOTimerEventSource *source) {
     const int status = ponReadStatus();
     if (status >= 0 && gPowerButton.sample((status & 0x80) != 0) && gPower.request())
         __atomic_fetch_add(&zeta_hid_power_stats[0], 1, __ATOMIC_RELAXED);
+    volumePoll(status);
     source->setTimeoutMS(40);
 }
 
@@ -448,9 +493,28 @@ static void startPowerKey(IOService *device) {
     const vm_offset_t mbase = ml_io_map_unmappable((vm_offset_t)mfirst, msize, ZETA_VM_WIMG_IO);
     if (!mbase) {IOLog("zeta-hid: power key: APID map failed\n"); return;}
     volatile uint32_t *const map = (volatile uint32_t *)(mbase + (mphys - mfirst));
-    int apid = -1;
-    for (unsigned n = 0; n < 0x200 && apid < 0; ++n) {const uint32_t e = map[n]; if (e && ((e >> 8) & 0xfff) == ppid) apid = (int)n;}
+    int apid = -1, volApid = -1;
+    const unsigned volPpid = 1u << 8 | 0x8d; // PM8350 (sid 1) GPIO 6
+    for (unsigned n = 0; n < 0x200; ++n) {
+        const uint32_t e = map[n];
+        if (e && ((e >> 8) & 0xfff) == ppid && apid < 0) apid = (int)n;
+        if (e && ((e >> 8) & 0xfff) == volPpid && volApid < 0) volApid = (int)n;
+    }
     ml_io_unmap(mbase, msize);
+    if (bootArg("offline-volume-keys")) {
+        if (volApid < 0) IOLog("zeta-hid: volume keys: no APID for PM8350 GPIO 6\n");
+        else {
+            const uint64_t vphys = 0xe600000ull + 0x80 * (unsigned)volApid, vfirst = vphys & ~(uint64_t)page_mask;
+            gVolUpSize = (vm_size_t)(((vphys + 0x20 + page_mask) & ~(uint64_t)page_mask) - vfirst);
+            gVolUpBase = ml_io_map_unmappable((vm_offset_t)vfirst, gVolUpSize, ZETA_VM_WIMG_IO);
+            if (gVolUpBase) {
+                gVolUpChannel = (volatile uint32_t *)(gVolUpBase + (vphys - vfirst));
+                gVolumeKeys = true;
+                IOLog("zeta-hid: volume keys: up on PM8350 GPIO 6 apid %d (mode %#x pull %#x en %#x), down on PON RESIN\n", volApid,
+                      spmiReadByte(gVolUpChannel, 0x8d40), spmiReadByte(gVolUpChannel, 0x8d42), spmiReadByte(gVolUpChannel, 0x8d46));
+            } else {gVolUpSize = 0; IOLog("zeta-hid: volume keys: channel map failed\n");}
+        }
+    }
     if (apid < 0) {IOLog("zeta-hid: power key: no APID for PON\n"); return;}
     const uint64_t cphys = 0xe600000ull + 0x80 * (unsigned)apid, cfirst = cphys & ~(uint64_t)page_mask;
     gPonSize = (vm_size_t)(((cphys + 0x20 + page_mask) & ~(uint64_t)page_mask) - cfirst);

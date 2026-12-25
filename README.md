@@ -55,7 +55,7 @@ Two folders come from your dump by hand, because their partitions differ in form
 fastboot flash userdata out/userdata.img            # erases the phone's data
 ./build.py log                                      # in a second terminal; leave it running
 ./build.py boot                                     # starts out/boot.img from RAM
-./build.py install                                  # once, about 70 MB over the log port; it can be interrupted and run again
+./build.py install                                  # once; about 45 minutes, can be interrupted and run again
 ```
 
 Restart the phone into fastboot (hold power and volume down), run `./build.py boot` again, and when iOS is up:

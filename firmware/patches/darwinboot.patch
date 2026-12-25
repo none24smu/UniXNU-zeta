@@ -1,0 +1,52 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 109479e..983b9fa 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -352,6 +352,9 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+   UINT64                       Glyph, Data;
+   CHAR16                       Ch;
+ 
++  // Keep direct framebuffer diagnostics available on the USB log console.
++  Print (L"DARWINBOOT: %s\n", Text);
++
+   if (EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) ||
+       EFI_ERROR (DarwinBootVideoFromGop (Gop, Video))) { return; }
+   Cell = 6 * Scale;
+@@ -525,7 +528,7 @@ Boot (
+   if (TreePath == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
+   CopyMem (TreePath, Request->KernelPath, Length);
+   StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".adt");
+-  Status = ReadFile (Root, TreePath, SIZE_16MB, &Tree, &TreeSize);
++  Status = ReadFile (Root, TreePath, SIZE_64MB, &Tree, &TreeSize);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Offset = 0;
+   RamdiskOffset = MAX_UINTN;
+@@ -608,6 +611,11 @@ Boot (
+          Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
+   Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
+          Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
++  if (AsciiStrStr (CommandLine, "darwinboot-validate-only=1") != NULL) {
++    Print (L"DARWINBOOT: validation complete; owned=0x%lx used=0x%lx; firmware retained\n", WindowSize, Used);
++    Status = EFI_SUCCESS;
++    goto Cleanup;
++  }
+   Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
+ 
+   //
+@@ -647,6 +655,8 @@ Boot (
+   CpuDeadLoop ();
+   return EFI_ABORTED;
+ Fail:
++  Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
++Cleanup:
+   if (Root != NULL) { Root->Close (Root); }
+   if (Image != NULL) { FreePool (Image); }
+   if (Tree != NULL) { FreePool (Tree); }
+@@ -654,7 +664,6 @@ Fail:
+   if (TreePath != NULL) { FreePool (TreePath); }
+   if (Map != NULL) { FreePool (Map); }
+   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (WindowSize)); }
+-  Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
+   return Status;
+ }
+ 

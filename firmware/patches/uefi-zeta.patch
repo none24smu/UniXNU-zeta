@@ -1,0 +1,1892 @@
+diff --git a/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.c b/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.c
+new file mode 100644
+index 00000000..839b60ab
+--- /dev/null
++++ b/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.c
+@@ -0,0 +1,229 @@
++/** @file
++  Shows the boot log on the phone: everything FrameBufferSerialPortLib wrote
++  since SEC (the DEBUG log), plus the UniXNU and console lines the USB serial
++  driver adds, from the ring at the end of "Display Reserved"
++  (FrameBufferLogRing.h).
++
++  The early frame buffer log scrolls away and the UniXNU menu draws over it;
++  the ring keeps the last PcdFrameBufferLogRingSize bytes. The view opens on
++  the newest page. Volume up and down turn the pages, power returns to the
++  menu. It is in the FV, because the enrolled Secure Boot keys refuse
++  unsigned images from a volume; a payload entry starts it as
++  "fv:<FILE_GUID>".
++**/
++
++#include <Uefi.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/MemoryMapHelperLib.h>
++#include <Library/UefiApplicationEntryPoint.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++#include <Library/FrameBufferLogRing.h>
++
++typedef struct {
++  UINTN  Start;
++  UINTN  Length;
++} LINE;
++
++STATIC CHAR8  *mLog;
++STATIC LINE   *mLines;
++STATIC UINTN  mLineCount;
++
++//
++// Copies the ring, oldest byte first, before anything printed here adds to it.
++//
++STATIC
++EFI_STATUS
++SnapshotRing (
++  OUT UINT64  *Lost
++  )
++{
++  EFI_MEMORY_REGION_DESCRIPTOR  Display;
++  FB_LOG_RING                   *Ring;
++  UINT32                        Size;
++  UINT64                        Head;
++  UINTN                         Count;
++  UINTN                         Index;
++
++  Size = FixedPcdGet32 (PcdFrameBufferLogRingSize);
++  if ((Size == 0) || EFI_ERROR (LocateMemoryRegionByName ("Display Reserved", &Display))) {
++    return EFI_UNSUPPORTED;
++  }
++
++  Ring = FrameBufferLogRing (Display.Address, Display.Length, Size);
++  if ((Ring->Magic != FB_LOG_RING_MAGIC) || (Ring->Size != Size)) {
++    return EFI_NOT_FOUND;
++  }
++
++  Head  = Ring->Head;
++  Count = (Head < Size) ? (UINTN)Head : Size;
++  *Lost = Head - Count;
++
++  mLog = AllocatePool (Count + 1);
++  if (mLog == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  for (Index = 0; Index < Count; Index++) {
++    mLog[Index] = (CHAR8)Ring->Data[(Head - Count + Index) % Size];
++  }
++
++  mLog[Count] = '\0';
++  return EFI_SUCCESS;
++}
++
++//
++// Splits the copy into screen lines, wrapping at the console width.
++//
++STATIC
++EFI_STATUS
++SplitLines (
++  IN UINTN  Columns
++  )
++{
++  UINTN  Length;
++  UINTN  Index;
++  UINTN  Start;
++  UINTN  Capacity;
++  UINTN  Pass;
++
++  Length   = AsciiStrLen (mLog);
++  Capacity = 0;
++  for (Pass = 0; Pass < 2; Pass++) {
++    mLineCount = 0;
++    Start      = 0;
++    for (Index = 0; Index <= Length; Index++) {
++      if ((Index == Length) || (mLog[Index] == '\n') || (Index - Start == Columns)) {
++        if (Pass == 1) {
++          mLines[mLineCount].Start  = Start;
++          mLines[mLineCount].Length = Index - Start;
++        }
++
++        mLineCount++;
++        Start = ((Index < Length) && (mLog[Index] == '\n')) ? Index + 1 : Index;
++      }
++    }
++
++    if (Pass == 0) {
++      Capacity = mLineCount;
++      mLines   = AllocatePool (Capacity * sizeof (LINE));
++      if (mLines == NULL) {
++        return EFI_OUT_OF_RESOURCES;
++      }
++    }
++  }
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++VOID
++ShowPage (
++  IN UINTN   First,
++  IN UINTN   Rows,
++  IN UINTN   Columns,
++  IN UINT64  Lost
++  )
++{
++  CHAR16  *Text;
++  UINTN   Line;
++  UINTN   Index;
++  UINTN   Out;
++  CHAR8   Char;
++
++  Text = AllocatePool ((Columns + 1) * sizeof (CHAR16));
++  if (Text == NULL) {
++    return;
++  }
++
++  gST->ConOut->ClearScreen (gST->ConOut);
++  for (Line = First; (Line < First + Rows) && (Line < mLineCount); Line++) {
++    Out = 0;
++    for (Index = 0; Index < mLines[Line].Length; Index++) {
++      Char = mLog[mLines[Line].Start + Index];
++      if (Char == '\r') {
++        continue;
++      }
++
++      Text[Out++] = ((Char >= 0x20) && (Char < 0x7F)) ? (CHAR16)Char : L'.';
++    }
++
++    Text[Out] = L'\0';
++    gST->ConOut->SetCursorPosition (gST->ConOut, 0, Line - First);
++    gST->ConOut->OutputString (gST->ConOut, Text);
++  }
++
++  gST->ConOut->SetCursorPosition (gST->ConOut, 0, Rows);
++  Print (
++    L"-- lines %u-%u of %u%a -- vol up/down: page, power: back",
++    (UINT32)(First + 1),
++    (UINT32)((First + Rows < mLineCount) ? First + Rows : mLineCount),
++    (UINT32)mLineCount,
++    (Lost != 0) ? " (oldest lost)" : ""
++    );
++  FreePool (Text);
++}
++
++EFI_STATUS
++EFIAPI
++ZetaLogViewEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS     Status;
++  EFI_INPUT_KEY  Key;
++  UINTN          Columns;
++  UINTN          Rows;
++  UINTN          First;
++  UINTN          Index;
++  UINT64         Lost;
++
++  Status = SnapshotRing (&Lost);
++  if (EFI_ERROR (Status)) {
++    Print (L"ZetaLogView: no log ring: %r\n", Status);
++    gBS->Stall (3000000);
++    return Status;
++  }
++
++  if (EFI_ERROR (gST->ConOut->QueryMode (gST->ConOut, gST->ConOut->Mode->Mode, &Columns, &Rows)) || (Rows < 2)) {
++    Columns = 80;
++    Rows    = 25;
++  }
++
++  // The last row holds the status line
++  Rows--;
++  Status = SplitLines (Columns);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  gST->ConOut->EnableCursor (gST->ConOut, FALSE);
++
++  // The button press that started the entry may still be queued
++  while (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++  }
++
++  First = (mLineCount > Rows) ? mLineCount - Rows : 0;
++  for ( ; ;) {
++    ShowPage (First, Rows, Columns, Lost);
++    gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &Index);
++    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++      continue;
++    }
++
++    if (Key.ScanCode == SCAN_UP) {
++      First = (First > Rows) ? First - Rows : 0;
++    } else if (Key.ScanCode == SCAN_DOWN) {
++      if (First + Rows < mLineCount) {
++        First += Rows;
++      }
++    } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.ScanCode == SCAN_ESC)) {
++      break;
++    }
++  }
++
++  gST->ConOut->ClearScreen (gST->ConOut);
++  return EFI_SUCCESS;
++}
+diff --git a/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.inf b/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.inf
+new file mode 100644
+index 00000000..e41e2f0f
+--- /dev/null
++++ b/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.inf
+@@ -0,0 +1,32 @@
++## @file
++#  zeta boot log viewer: pages through the in-memory log ring on the phone
++#  screen. Lives in the FV (Secure Boot).
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION    = 0x00010019
++  BASE_NAME      = ZetaLogView
++  FILE_GUID      = 7BABEE11-D5CC-4F71-BAF1-FCA6DDFD2175
++  MODULE_TYPE    = UEFI_APPLICATION
++  VERSION_STRING = 0.1
++  ENTRY_POINT    = ZetaLogViewEntry
++
++[Sources]
++  ZetaLogView.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  SiliciumPkg/SiliciumPkg.dec
++
++[LibraryClasses]
++  BaseMemoryLib
++  MemoryAllocationLib
++  MemoryMapHelperLib
++  UefiApplicationEntryPoint
++  UefiBootServicesTableLib
++  UefiLib
++
++[FixedPcd]
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferLogRingSize
+diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.c b/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.c
+new file mode 100644
+index 00000000..42c816e5
+--- /dev/null
++++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.c
+@@ -0,0 +1,20 @@
++// Bisect helper, not for commit: reset 40 s after load so a surviving build is told apart by timing.
++#include <Uefi.h>
++#include <Library/DebugLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++
++STATIC VOID EFIAPI Fire (IN EFI_EVENT Event, IN VOID *Context)
++{
++  DEBUG ((DEBUG_ERROR, "ZetaResetProbe: reset\n"));
++  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++}
++
++EFI_STATUS EFIAPI ZetaResetProbeEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
++{
++  EFI_EVENT Event;
++  gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_NOTIFY, Fire, NULL, &Event);
++  gBS->SetTimer (Event, TimerRelative, 400000000ULL);
++  DEBUG ((DEBUG_ERROR, "ZetaResetProbe: armed\n"));
++  return EFI_SUCCESS;
++}
+diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.inf b/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.inf
+new file mode 100644
+index 00000000..ae9a629a
+--- /dev/null
++++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.inf
+@@ -0,0 +1,22 @@
++[Defines]
++  INF_VERSION                    = 0x0001001B
++  BASE_NAME                      = ZetaResetProbeDxe
++  FILE_GUID                      = 0D5B7A61-3E2C-4F8A-B1C9-7E4D2A6F9B13
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = ZetaResetProbeEntry
++
++[Sources]
++  ZetaResetProbeDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++
++[LibraryClasses]
++  DebugLib
++  UefiBootServicesTableLib
++  UefiRuntimeServicesTableLib
++  UefiDriverEntryPoint
++
++[Depex]
++  gEfiTimerArchProtocolGuid AND gEfiResetArchProtocolGuid
+diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/KernelProbe.h b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/KernelProbe.h
+new file mode 100644
+index 00000000..ba0c1b3b
+--- /dev/null
++++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/KernelProbe.h
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef ZETA_KERNEL_PROBE_H_
++#define ZETA_KERNEL_PROBE_H_
++
++// The stock zeta DT reserves 2 MiB at 0xA9000000 as ramoops. The kernel
++// entry probe uses the first cache line; it is outside the owned window.
++#define ZETA_KERNEL_PROBE_ADDRESS  0xA9000000
++#define ZETA_KERNEL_PROBE_MAGIC    0x314252504154455AULL // ZETAPRB1
++typedef struct {
++  UINT64 Magic;
++  UINT32 Version;
++  UINT32 Stage;
++  UINT64 Nonce;
++  UINT64 BootArgs;
++  UINT64 CurrentEl;
++  UINT64 Sctlr;
++  UINT64 Pc;
++  UINT64 Counter;
++} ZETA_KERNEL_PROBE;
++STATIC_ASSERT (sizeof (ZETA_KERNEL_PROBE) == 64, "kernel probe ABI");
++
++#endif
+diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbDescriptors.h b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbDescriptors.h
+new file mode 100644
+index 00000000..3f208070
+--- /dev/null
++++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbDescriptors.h
+@@ -0,0 +1,97 @@
++/** @file
++  USB descriptors of the zeta UEFI log port: one CDC ACM function.
++
++  The VID:PID is the Linux gadget serial (CDC ACM) pair, so the PC's cdc_acm driver binds and the log
++  appears as /dev/ttyACM*. The ACM descriptor announces no line coding or control line requests:
++  UsbDeviceDxe stalls class requests, and cdc_acm ignores their failure only for such a function.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#ifndef _ZETA_USB_DESCRIPTORS_H_
++#define _ZETA_USB_DESCRIPTORS_H_
++
++#define ZETA_USB_VID          0x0525
++#define ZETA_USB_PID          0xA4A7
++
++#define EP_NOTIFY             0x82    // interrupt IN, never used but required by cdc_acm
++#define EP_BULK_IN            0x81
++#define EP_BULK_OUT           0x01
++
++#define LO(x)  ((x) & 0xFF)
++#define HI(x)  (((x) >> 8) & 0xFF)
++
++STATIC UINT8  mDeviceDescriptor[] = {
++  18, USB_DESC_TYPE_DEVICE, LO (0x0210), HI (0x0210),
++  0x02, 0x00, 0x00,                    // CDC at device level
++  64,
++  LO (ZETA_USB_VID), HI (ZETA_USB_VID), LO (ZETA_USB_PID), HI (ZETA_USB_PID),
++  0x00, 0x01,                          // bcdDevice 1.00
++  1, 2, 3,                             // strings
++  1
++};
++
++STATIC UINT8  mSsDeviceDescriptor[] = {
++  18, USB_DESC_TYPE_DEVICE, LO (0x0300), HI (0x0300),
++  0x02, 0x00, 0x00,
++  9,                                   // 512 byte EP0
++  LO (ZETA_USB_VID), HI (ZETA_USB_VID), LO (ZETA_USB_PID), HI (ZETA_USB_PID),
++  0x00, 0x01,
++  1, 2, 3,
++  1
++};
++
++STATIC UINT8  mDeviceQualifier[] = {
++  10, USB_DESC_TYPE_DEVICE_QUALIFIER, LO (0x0200), HI (0x0200),
++  0x02, 0x00, 0x00, 64, 1, 0
++};
++
++// BOS: USB 2.0 extension (LPM) and SuperSpeed device capability
++STATIC UINT8  mBos[] = {
++  5, 0x0F, 22, 0, 2,
++  7, 0x10, 0x02, 0x02, 0x00, 0x00, 0x00,
++  10, 0x10, 0x03, 0x00, 0x0E, 0x00, 0x01, 0x0A, 0xFF, 0x07
++};
++
++#define CONFIG_BYTES(EpCompanion)  (9 + 9 + 5 + 5 + 4 + 5 + 7 + 9 + 7 + 7 + 3 * (EpCompanion))
++
++#define CONFIG_HEAD(EpCompanion)                                                                   \
++  9, USB_DESC_TYPE_CONFIG, LO (CONFIG_BYTES (EpCompanion)), HI (CONFIG_BYTES (EpCompanion)),       \
++  2, 1, 0, 0xC0, 50,                                                                               \
++  /* Interface 0: communication, ACM, no protocol */                                               \
++  9, USB_DESC_TYPE_INTERFACE, 0, 0, 1, 0x02, 0x02, 0x00, 0,                                        \
++  5, 0x24, 0x00, LO (0x0110), HI (0x0110),  /* header */                                           \
++  5, 0x24, 0x01, 0x00, 1,                   /* call management: data interface 1 */                \
++  4, 0x24, 0x02, 0x00,                      /* ACM: no requests */                                 \
++  5, 0x24, 0x06, 0, 1                       /* union: master 0, slave 1 */
++
++STATIC UINT8  mConfig[] = {
++  CONFIG_HEAD (0),
++  7, USB_DESC_TYPE_ENDPOINT, EP_NOTIFY, 0x03, 16, 0, 9,
++  9, USB_DESC_TYPE_INTERFACE, 1, 0, 2, 0x0A, 0x00, 0x00, 0,
++  7, USB_DESC_TYPE_ENDPOINT, EP_BULK_IN, 0x02, LO (512), HI (512), 0,
++  7, USB_DESC_TYPE_ENDPOINT, EP_BULK_OUT, 0x02, LO (512), HI (512), 0
++};
++
++STATIC UINT8  mSsConfig[] = {
++  CONFIG_HEAD (6),
++  7, USB_DESC_TYPE_ENDPOINT, EP_NOTIFY, 0x03, 16, 0, 9,
++  6, 0x30, 0, 0, 16, 0,
++  9, USB_DESC_TYPE_INTERFACE, 1, 0, 2, 0x0A, 0x00, 0x00, 0,
++  7, USB_DESC_TYPE_ENDPOINT, EP_BULK_IN, 0x02, LO (1024), HI (1024), 0,
++  6, 0x30, 0, 0, 0, 0,
++  7, USB_DESC_TYPE_ENDPOINT, EP_BULK_OUT, 0x02, LO (1024), HI (1024), 0,
++  6, 0x30, 0, 0, 0, 0
++};
++
++STATIC UINT8  mLanguages[] = { 4, USB_DESC_TYPE_STRING, 0x09, 0x04 };
++STATIC UINT8  mManufacturer[] = {
++  14, USB_DESC_TYPE_STRING, 'U', 0, 'n', 0, 'i', 0, 'X', 0, 'N', 0, 'U', 0
++};
++STATIC UINT8  mProduct[] = {
++  28, USB_DESC_TYPE_STRING, 'z', 0, 'e', 0, 't', 0, 'a', 0, ' ', 0, 'U', 0, 'E', 0, 'F', 0, 'I', 0, ' ', 0,
++  'l', 0, 'o', 0, 'g', 0
++};
++STATIC UINT8  mSerial[] = { 4, USB_DESC_TYPE_STRING, '0', 0 };
++
++#endif /* _ZETA_USB_DESCRIPTORS_H_ */
+diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbLogControl.h b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbLogControl.h
+new file mode 100644
+index 00000000..e9885013
+--- /dev/null
++++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbLogControl.h
+@@ -0,0 +1,27 @@
++/** USB log control frame parser. SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef ZETA_USB_LOG_CONTROL_H_
++#define ZETA_USB_LOG_CONTROL_H_
++
++#define ZETA_BOOTLOADER_COMMAND "\0ZETA:REBOOT-BOOTLOADER\n"
++
++// Reserve a NUL-prefixed frame; ordinary serial input still reaches SerialIo.
++// State survives USB packet boundaries and is cleared on disconnection.
++static inline int
++ZetaControlByte (unsigned *Position, unsigned char Byte, int *ResetRequested)
++{
++  static const unsigned char Command[] = ZETA_BOOTLOADER_COMMAND;
++  if (Byte == Command[*Position]) {
++    if (++*Position == sizeof (Command) - 1) {
++      *Position = 0;
++      *ResetRequested = 1;
++    }
++    return 1;
++  }
++  *Position = 0;
++  if (Byte == Command[0]) {
++    *Position = 1;
++    return 1;
++  }
++  return 0;
++}
++#endif
+diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.c b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.c
+new file mode 100644
+index 00000000..e6652fc5
+--- /dev/null
++++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.c
+@@ -0,0 +1,763 @@
++/** @file
++  The UEFI log of the Surface Duo 2 as a USB serial port.
++
++  The PC sees a CDC ACM function (UsbDescriptors.h) and reads the log from /dev/ttyACM*. What it carries:
++
++  * the DEBUG log: FrameBufferSerialPortLib copies every write into a ring in memory (FrameBufferLogRing.h),
++    from SEC on, so the port also replays what happened before USB came up;
++  * writes to the EFI_SERIAL_IO_PROTOCOL this driver produces (the UniXNU log);
++  * text printed on the console (gST->ConOut), such as the DarwinBoot messages.
++
++  The last two go into the same ring, without showing up twice on the screen. Bytes the PC sends are
++  returned by SerialIo->Read, except for the framed bootloader reset command.
++
++  The stock UsbDeviceDxe does the USB protocol work (enumeration, standard requests) on the stock
++  UsbfnDwc3Dxe controller driver; its interface is declared below because the Qualcomm header clashes
++  with the current MdePkg Usb.h. A timer polls it. Before boot services end the remaining log is sent:
++  ExitBootServices is wrapped, because the controller is reset by UsbConfigDxe in its own notification.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Uefi.h>
++#include <IndustryStandard/Usb.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/DevicePathLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/MemoryMapHelperLib.h>
++#include <Library/PrintLib.h>
++#include <Library/IoLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <Library/UefiLib.h>
++#include <Library/FrameBufferLogRing.h>
++#include <Protocol/DevicePath.h>
++#include <Protocol/SerialIo.h>
++
++#define USB_DESC_TYPE_DEVICE_QUALIFIER  0x06
++
++#include "UsbDescriptors.h"
++#include "UsbLogControl.h"
++#include "KernelProbe.h"
++#include "../ZetaKeyInputDxe/ZetaSpmiKeys.h"
++
++//
++// EFI_USB_DEVICE_PROTOCOL of the stock UsbDeviceDxe (QcomPkg Protocol/EFIUsbDevice.h)
++//
++typedef enum {
++  UsbDeviceEventNoEvent,
++  UsbDeviceEventDeviceStateChange,
++  UsbDeviceEventTransferNotification,
++  UsbDeviceEventOemEvent
++} USB_DEVICE_EVENT;
++
++typedef enum {
++  UsbDeviceTransferStatusActive,
++  UsbDeviceTransferStatusCompleteOK,
++  UsbDeviceTransferStatusCancelled,
++  UsbDeviceTransferStatusCompleteError,
++} USB_DEVICE_TRANSFER_STATUS;
++
++typedef enum {
++  UsbDeviceStateConnected,
++  UsbDeviceStateDisconnected
++} USB_DEVICE_STATE;
++
++typedef struct {
++  USB_DEVICE_TRANSFER_STATUS  Status;
++  UINT8                       EndpointIndex;
++  UINTN                       BytesCompleted;
++  VOID                        *DataBuffer;
++} USB_DEVICE_TRANSFER_OUTCOME;
++
++typedef struct {
++  EFI_GUID  DataGuid;
++  UINTN     VersionNumber;
++  UINTN     Size;
++  VOID      *Context;      // freed by the caller with FreePool
++} USB_DEVICE_OEM_DATA;
++
++typedef union {
++  USB_DEVICE_STATE             DeviceState;
++  USB_DEVICE_TRANSFER_OUTCOME  TransferOutcome;
++  USB_DEVICE_OEM_DATA          OemData;
++} USB_DEVICE_EVENT_DATA;
++
++typedef struct {
++  VOID   *DeviceDescriptor;
++  VOID   **Descriptors;
++  VOID   *SSDeviceDescriptor;
++  VOID   **SSDescriptors;
++  VOID   *DeviceQualifierDescriptor;
++  VOID   *BinaryDeviceOjectStore;
++  UINT8  StringDescriptorCount;
++  VOID   **StringDescritors;
++} USB_DEVICE_DESCRIPTOR_SET;
++
++typedef struct {
++  UINTN  Revision;
++  VOID   *Start;
++  EFI_STATUS (*Send)(IN UINT8 EndpointIndex, IN UINTN Size, IN VOID *Buffer);
++  EFI_STATUS (EFIAPI *HandleEvent)(OUT USB_DEVICE_EVENT *Event, OUT UINTN *DataSize, OUT USB_DEVICE_EVENT_DATA *EventData);
++  EFI_STATUS (EFIAPI *AllocateTransferBuffer)(IN UINTN Size, OUT VOID **Buffer);
++  EFI_STATUS (EFIAPI *FreeTransferBuffer)(IN VOID *Buffer);
++  EFI_STATUS (*Stop)(VOID);
++  EFI_STATUS (*AbortXfer)(IN UINT8 EndpointIndex);
++  EFI_STATUS (EFIAPI *SetEndpointStallState)(IN UINT8 EndpointIndex, IN BOOLEAN State);
++  EFI_STATUS (*StartEx)(IN USB_DEVICE_DESCRIPTOR_SET *UsbDevDescSet);
++} EFI_USB_DEVICE_PROTOCOL;
++
++extern EFI_GUID  gEfiUsbDeviceProtocolGuid;
++
++#define POLL_100NS       (10 * 1000)         // 1 ms
++#define START_RETRY      1000                // polls between attempts to start the controller
++#define TX_BYTES         SIZE_16KB
++#define RX_BYTES         1024                // whole SuperSpeed packets
++#define INPUT_BYTES      256
++#define FLUSH_US         (500 * 1000)        // at most this long before the kernel takes over
++#define FLUSH_STEP_US    100
++
++typedef struct {
++  VENDOR_DEVICE_PATH          Vendor;
++  EFI_DEVICE_PATH_PROTOCOL    End;
++} ZETA_USB_SERIAL_DEVICE_PATH;
++
++STATIC ZETA_USB_SERIAL_DEVICE_PATH  mDevicePath = {
++  {
++    { HARDWARE_DEVICE_PATH, HW_VENDOR_DP, { sizeof (VENDOR_DEVICE_PATH), 0 } },
++    { 0x5B1F3A0E, 0x7C64, 0x4E2B, { 0x9D, 0x1A, 0x6F, 0x0C, 0x2E, 0x8B, 0x4A, 0x71 } }
++  },
++  { END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, { sizeof (EFI_DEVICE_PATH_PROTOCOL), 0 } }
++};
++
++STATIC VOID  *mConfigs[]   = { mConfig };
++STATIC VOID  *mSsConfigs[] = { mSsConfig };
++STATIC VOID  *mStrings[]   = { mLanguages, mManufacturer, mProduct, mSerial };
++
++STATIC USB_DEVICE_DESCRIPTOR_SET  mDescriptorSet = {
++  mDeviceDescriptor, mConfigs, mSsDeviceDescriptor, mSsConfigs, mDeviceQualifier, mBos,
++  ARRAY_SIZE (mStrings), mStrings
++};
++
++STATIC EFI_USB_DEVICE_PROTOCOL  *mUsb;
++STATIC volatile FB_LOG_RING     *mRing;
++STATIC UINT64                   mTail;           // next ring byte to send
++STATIC UINT64                   mTxEnd;
++STATIC UINTN                    mTxPrefix;
++STATIC BOOLEAN                  mStarted;
++STATIC BOOLEAN                  mConnected;
++STATIC BOOLEAN                  mTxBusy;
++STATIC BOOLEAN                  mRxBusy;
++STATIC UINTN                    mStartWait;
++STATIC UINT8                    *mTxBuffer;
++STATIC UINT8                    *mRxBuffer;
++STATIC UINT8                    mInput[INPUT_BYTES];
++STATIC UINTN                    mInputHead;
++STATIC UINTN                    mInputCount;
++STATIC EFI_EVENT                mPollEvent;
++STATIC unsigned                 mControlPosition;
++STATIC int                      mResetRequested;
++STATIC UINTN                    mResetPolls;
++
++STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *mConOut;
++STATIC EFI_TEXT_STRING                  mConOutString;
++STATIC EFI_EXIT_BOOT_SERVICES           mExitBootServices;
++
++STATIC
++VOID
++EFIAPI
++ControllerInitNotify (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++}
++
++STATIC
++EFI_STATUS
++SetBootloaderReason (
++  VOID
++  )
++{
++  struct zk_arbiter Arbiter = {
++    (volatile uint32_t *)(UINTN)0x0C440000,
++    (volatile uint32_t *)(UINTN)0x0C40A000,
++    (volatile uint32_t *)(UINTN)0x0E600000,
++    0
++  };
++  int    Apid;
++  UINTN  Channel;
++  UINTN  Polls;
++  UINT32 Status;
++  UINT8  Before;
++  UINT8  After;
++  UINT8  Wanted;
++
++  // Stock zeta DT: PMK8350 SID 0, SDAM 0x7100, restart@48,
++  // bits <1 7>. qcom-reboot-reason.c assigns bootloader reason 2.
++  // ResetRuntimeDxe's SetSpareReg target in this XBL PmicDxeLa is an
++  // EFI_UNSUPPORTED stub, so use the same arbiter v5 path as Linux.
++  if (zk_find_apid (&Arbiter, 0x071, &Apid) != 0) {
++    return EFI_NOT_FOUND;
++  }
++  if ((Arbiter.cnfg[(ZK_OWNERSHIP + 4 * Apid) / 4] & ZK_OWNER_MASK) != Arbiter.ee) {
++    return EFI_ACCESS_DENIED;
++  }
++  if (zk_read8 (&Arbiter, Apid, 0x48, &Before) != 0) {
++    return EFI_DEVICE_ERROR;
++  }
++  Wanted = (Before & 1) | (2 << 1);
++  Channel = 0x0C600000 + (UINTN)Apid * 0x10000;
++  MmioWrite32 (Channel + 0x10, Wanted);
++  // EXT_WRITEL opcode 0, low address byte in bits 11:4, byte-count 0.
++  MmioWrite32 (Channel, 0x48 << 4);
++  for (Polls = 0; Polls < ZK_POLLS; Polls++) {
++    Status = MmioRead32 (Channel + ZK_STATUS);
++    if ((Status & ZK_STATUS_DONE) != 0) {
++      if ((Status & ZK_STATUS_ERRORS) != 0) {
++        return EFI_DEVICE_ERROR;
++      }
++      if (zk_read8 (&Arbiter, Apid, 0x48, &After) != 0) {
++        return EFI_DEVICE_ERROR;
++      }
++      DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: SDAM boot reason APID=%u before=0x%x after=0x%x\n",
++              Apid, Before, After));
++      return (After == Wanted) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
++    }
++  }
++  return EFI_TIMEOUT;
++}
++
++STATIC
++VOID
++RingAppend (
++  IN CONST UINT8  *Buffer,
++  IN UINTN        Count
++  )
++{
++  UINT32  Size;
++
++  if (mRing == NULL) {
++    return;
++  }
++
++  Size = mRing->Size;
++  while (Count-- > 0) {
++    mRing->Data[mRing->Head % Size] = *Buffer++;
++    mRing->Head++;
++  }
++}
++
++STATIC
++VOID
++ReceiveNext (
++  VOID
++  )
++{
++  if (!mConnected || mRxBusy) {
++    return;
++  }
++
++  if (!EFI_ERROR (mUsb->Send (EP_BULK_OUT, RX_BYTES, mRxBuffer))) {
++    mRxBusy = TRUE;
++  }
++}
++
++STATIC
++VOID
++SendNext (
++  VOID
++  )
++{
++  UINT64  Head;
++  UINT64  Lost;
++  UINTN   Count;
++  UINTN   Index;
++  UINT64  Next;
++  UINT32  Size;
++  CHAR8   Note[64];
++
++  if (!mConnected || mTxBusy || (mRing == NULL)) {
++    return;
++  }
++
++  Head = mRing->Head;
++  Size = mRing->Size;
++  if (Head == mTail) {
++    return;
++  }
++
++  Count = 0;
++  if (Head - mTail > Size) {
++    // The ring went round while nobody was reading
++    Lost  = Head - Size - mTail;
++    mTail = Head - Size;
++    Count = AsciiSPrint (Note, sizeof (Note), "\r\n[zeta usb serial: %lu bytes lost]\r\n", Lost);
++    CopyMem (mTxBuffer, Note, Count);
++  }
++
++  Next = mTail;
++  for (Index = Count; Index < TX_BYTES && Next < Head; Index++) {
++    mTxBuffer[Index] = mRing->Data[Next % Size];
++    Next++;
++  }
++
++  if (!EFI_ERROR (mUsb->Send (EP_BULK_IN, Index, mTxBuffer))) {
++    mTxEnd    = Next;
++    mTxPrefix = Count;
++    mTxBusy = TRUE;
++  }
++}
++
++STATIC
++VOID
++HandleUsb (
++  VOID
++  )
++{
++  EFI_STATUS             Status;
++  USB_DEVICE_EVENT       Event;
++  USB_DEVICE_EVENT_DATA  Data;
++  UINTN                  DataSize;
++  UINTN                  Index;
++  UINTN                  Rounds;
++  UINTN                  Completed;
++  VOID                   *Buffer;
++
++  if (mStartWait > 0) {
++    mStartWait--;
++    return;
++  }
++
++  if (!mStarted) {
++    // The controller driver only exists once UsbConfigDxe has set the port up
++    Status = mUsb->StartEx (&mDescriptorSet);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: StartEx: %r (retry in 1s)\n", Status));
++      mStartWait = START_RETRY;
++      return;
++    }
++
++    DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: USB serial port started\n"));
++    mStarted = TRUE;
++  }
++
++  // StartEx initializes the underlying Usbfn controller. Match the Qualcomm
++  // FastbootLib sequence: allocate DMA buffers only after it succeeds.
++  if (mTxBuffer == NULL) {
++    Status = mUsb->AllocateTransferBuffer (TX_BYTES, &Buffer);
++    if (EFI_ERROR (Status)) {
++      mStartWait = START_RETRY;
++      DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: TX buffer: %r\n", Status));
++      return;
++    }
++
++    mTxBuffer = Buffer;
++  }
++
++  if (mRxBuffer == NULL) {
++    Status = mUsb->AllocateTransferBuffer (RX_BYTES, &Buffer);
++    if (EFI_ERROR (Status)) {
++      mStartWait = START_RETRY;
++      DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: RX buffer: %r\n", Status));
++      return;
++    }
++
++    mRxBuffer = Buffer;
++  }
++
++  for (Rounds = 0; Rounds < 16; Rounds++) {
++    DataSize = sizeof (Data);
++    ZeroMem (&Data, sizeof (Data));
++    Status = mUsb->HandleEvent (&Event, &DataSize, &Data);
++    if (EFI_ERROR (Status) || (Event == UsbDeviceEventNoEvent)) {
++      break;
++    }
++
++    switch (Event) {
++      case UsbDeviceEventDeviceStateChange:
++        mConnected = (Data.DeviceState == UsbDeviceStateConnected);
++        DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: connected=%u\n", mConnected));
++        mTxBusy    = FALSE;
++        mRxBusy    = FALSE;
++        mControlPosition = 0;
++        break;
++
++      case UsbDeviceEventTransferNotification:
++        if (Data.TransferOutcome.EndpointIndex == EP_BULK_IN) {
++          if (Data.TransferOutcome.Status != UsbDeviceTransferStatusActive) {
++            if (mTxBusy && (Data.TransferOutcome.Status == UsbDeviceTransferStatusCompleteOK)) {
++              Completed = Data.TransferOutcome.BytesCompleted;
++              if (Completed > mTxPrefix) {
++                mTail += MIN ((UINT64)(Completed - mTxPrefix), mTxEnd - mTail);
++              }
++            }
++
++            // Rejected, cancelled and failed transfers do not consume the
++            // ring. Keep the bytes for the next attempt or reconnection.
++            mTxBusy = FALSE;
++          }
++        } else if (Data.TransferOutcome.EndpointIndex == EP_BULK_OUT) {
++          if (Data.TransferOutcome.Status != UsbDeviceTransferStatusActive) {
++            mRxBusy = FALSE;
++          }
++          if (Data.TransferOutcome.Status == UsbDeviceTransferStatusCompleteOK) {
++            for (Index = 0; Index < Data.TransferOutcome.BytesCompleted && Index < RX_BYTES; Index++) {
++              if (ZetaControlByte (&mControlPosition, mRxBuffer[Index], &mResetRequested)) {
++                continue;
++              }
++              if (mInputCount < INPUT_BYTES) {
++                mInput[(mInputHead + mInputCount) % INPUT_BYTES] = mRxBuffer[Index];
++                mInputCount++;
++              }
++            }
++          }
++        }
++
++        break;
++
++      case UsbDeviceEventOemEvent:
++        if (Data.OemData.Context != NULL) {
++          FreePool (Data.OemData.Context);
++        }
++
++        break;
++
++      default:
++        break;
++    }
++  }
++
++  ReceiveNext ();
++  SendNext ();
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++ConOutString (
++  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
++  IN CHAR16                           *String
++  )
++{
++  CHAR16   *Char;
++  UINT8    Byte;
++  EFI_TPL  OldTpl;
++
++  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++  for (Char = String; *Char != L'\0'; Char++) {
++    Byte = (*Char < 0x80) ? (UINT8)*Char : '?';
++    RingAppend (&Byte, 1);
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  return mConOutString (This, String);
++}
++
++STATIC
++VOID
++HookConOut (
++  VOID
++  )
++{
++  // The console splitter replaces gST->ConOut once; copy what is printed there
++  if ((gST->ConOut == NULL) || (gST->ConOut == mConOut)) {
++    return;
++  }
++
++  if (mConOut != NULL) {
++    mConOut->OutputString = mConOutString;
++  }
++
++  mConOut                   = gST->ConOut;
++  mConOutString             = mConOut->OutputString;
++  mConOut->OutputString     = ConOutString;
++}
++
++STATIC
++VOID
++EFIAPI
++Poll (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  EFI_STATUS Status;
++
++  HookConOut ();
++  HandleUsb ();
++  if (mResetRequested) {
++    if (mResetPolls++ == 0) {
++      Status = SetBootloaderReason ();
++      if (EFI_ERROR (Status)) {
++        DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: bootloader reason failed: %r; reset cancelled\n", Status));
++        mResetRequested = 0;
++        mResetPolls = 0;
++        return;
++      }
++      DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: rebooting to bootloader\n"));
++    }
++
++    // Give the host the final log before resetting, with a bounded wait if
++    // it stopped reading. The SDAM reason was verified above; omit RESET_PARAM
++    // so the stock driver's unsupported PON spare setter is not used.
++    if ((!mTxBusy && (mRing->Head == mTail)) || (mResetPolls >= 500)) {
++      gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++      mResetRequested = 0;
++      mResetPolls = 0;
++      DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: bootloader reset returned unexpectedly\n"));
++    }
++  }
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++ExitBootServicesFlush (
++  IN EFI_HANDLE  ImageHandle,
++  IN UINTN       MapKey
++  )
++{
++  EFI_TPL  OldTpl;
++  UINTN    Waited;
++
++  // Send what is left while the controller still runs. At the timer's TPL the timer cannot poll at the
++  // same time, and UsbDeviceDxe may still raise the TPL itself.
++  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++  gBS->RestoreTPL (OldTpl);
++  if (OldTpl > TPL_CALLBACK) {
++    return mExitBootServices (ImageHandle, MapKey);
++  }
++
++  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
++  for (Waited = 0; mStarted && mConnected && Waited < FLUSH_US; Waited += FLUSH_STEP_US) {
++    HandleUsb ();
++    if (!mTxBusy && (mRing->Head == mTail)) {
++      break;
++    }
++
++    gBS->Stall (FLUSH_STEP_US);
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  return mExitBootServices (ImageHandle, MapKey);
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SerialReset (
++  IN EFI_SERIAL_IO_PROTOCOL  *This
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SerialSetAttributes (
++  IN EFI_SERIAL_IO_PROTOCOL  *This,
++  IN UINT64                  BaudRate,
++  IN UINT32                  ReceiveFifoDepth,
++  IN UINT32                  Timeout,
++  IN EFI_PARITY_TYPE         Parity,
++  IN UINT8                   DataBits,
++  IN EFI_STOP_BITS_TYPE      StopBits
++  )
++{
++  // A USB port has no line settings
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SerialSetControl (
++  IN EFI_SERIAL_IO_PROTOCOL  *This,
++  IN UINT32                  Control
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SerialGetControl (
++  IN  EFI_SERIAL_IO_PROTOCOL  *This,
++  OUT UINT32                  *Control
++  )
++{
++  *Control = EFI_SERIAL_CLEAR_TO_SEND | EFI_SERIAL_DATA_SET_READY | EFI_SERIAL_CARRIER_DETECT;
++  if (mInputCount == 0) {
++    *Control |= EFI_SERIAL_INPUT_BUFFER_EMPTY;
++  }
++
++  if (!mTxBusy) {
++    *Control |= EFI_SERIAL_OUTPUT_BUFFER_EMPTY;
++  }
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SerialWrite (
++  IN     EFI_SERIAL_IO_PROTOCOL  *This,
++  IN OUT UINTN                   *BufferSize,
++  IN     VOID                    *Buffer
++  )
++{
++  EFI_TPL  OldTpl;
++
++  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++  RingAppend (Buffer, *BufferSize);
++  gBS->RestoreTPL (OldTpl);
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SerialRead (
++  IN     EFI_SERIAL_IO_PROTOCOL  *This,
++  IN OUT UINTN                   *BufferSize,
++  OUT    VOID                    *Buffer
++  )
++{
++  EFI_TPL  OldTpl;
++  UINTN    Count;
++
++  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++  for (Count = 0; Count < *BufferSize && mInputCount > 0; Count++) {
++    ((UINT8 *)Buffer)[Count] = mInput[mInputHead];
++    mInputHead               = (mInputHead + 1) % INPUT_BYTES;
++    mInputCount--;
++  }
++
++  gBS->RestoreTPL (OldTpl);
++
++  *BufferSize = Count;
++  return (Count == 0) ? EFI_TIMEOUT : EFI_SUCCESS;
++}
++
++STATIC EFI_SERIAL_IO_MODE  mSerialMode = {
++  EFI_SERIAL_INPUT_BUFFER_EMPTY,
++  0,                // timeout
++  115200,
++  INPUT_BYTES,
++  8,
++  NoParity,
++  OneStopBit
++};
++
++STATIC EFI_SERIAL_IO_PROTOCOL  mSerialIo = {
++  EFI_SERIAL_IO_PROTOCOL_REVISION,
++  SerialReset,
++  SerialSetAttributes,
++  SerialSetControl,
++  SerialGetControl,
++  SerialWrite,
++  SerialRead,
++  &mSerialMode
++};
++
++EFI_STATUS
++EFIAPI
++ZetaUsbSerialDxeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS                    Status;
++  EFI_MEMORY_REGION_DESCRIPTOR  Display;
++  EFI_HANDLE                    Handle;
++  EFI_EVENT                     InitEvent;
++  EFI_GUID                      InitGuid = {
++    0x1c0cffce, 0xfc8d, 0x4e44, { 0x8c, 0x78, 0x9c, 0x9e, 0x5b, 0x53, 0x0d, 0x36 }
++  };
++  UINT32                        Size;
++
++  Size = FixedPcdGet32 (PcdFrameBufferLogRingSize);
++  if ((Size == 0) || EFI_ERROR (LocateMemoryRegionByName ("Display Reserved", &Display))) {
++    DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: no log ring\n"));
++    return EFI_UNSUPPORTED;
++  }
++
++  // The ring starts with the first DEBUG write; make sure it exists even if there was none
++  mRing = FrameBufferLogRing (Display.Address, Display.Length, Size);
++  if ((mRing->Magic != FB_LOG_RING_MAGIC) || (mRing->Size != Size)) {
++    mRing->Size  = Size;
++    mRing->Head  = 0;
++    mRing->Magic = FB_LOG_RING_MAGIC;
++  }
++
++  {
++    volatile ZETA_KERNEL_PROBE *Probe = (VOID *)(UINTN)ZETA_KERNEL_PROBE_ADDRESS;
++    if ((Probe->Magic == ZETA_KERNEL_PROBE_MAGIC) && (Probe->Version == 1) &&
++        (Probe->Stage >= 1) && (Probe->Stage <= 4) && (Probe->Nonce != 0)) {
++      DEBUG ((DEBUG_ERROR, "ZETAPROBE: retained stage=%u nonce=0x%lx\n", Probe->Stage, Probe->Nonce));
++      DEBUG ((DEBUG_ERROR, "ZETAPROBE: args=0x%lx CurrentEL=0x%lx SCTLR=0x%lx PC=0x%lx counter=0x%lx\n",
++              Probe->BootArgs, Probe->CurrentEl, Probe->Sctlr, Probe->Pc, Probe->Counter));
++      // The host records this run once. A later read cannot impersonate a
++      // fresh probe; each candidate also has its own nonce and input hashes.
++      Probe->Magic = 0;
++      MemoryFence ();
++    }
++  }
++
++  // Bring-up recovery: a kernel-requested reset must return to fastboot,
++  // even after ExitBootServices has stopped this USB polling driver.
++  Status = SetBootloaderReason ();
++  DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: kernel reset return to bootloader armed: %r\n", Status));
++
++  Status = gBS->LocateProtocol (&gEfiUsbDeviceProtocolGuid, NULL, (VOID **)&mUsb);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  // UsbConfigDxe listens for this event group to initialize device mode.
++  // This is the same handshake as Qualcomm's FastbootUsbDeviceStart.
++  Status = gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ControllerInitNotify,
++                             NULL, &InitGuid, &InitEvent);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: controller init event: %r\n", Status));
++    return Status;
++  }
++
++  gBS->SignalEvent (InitEvent);
++  gBS->CloseEvent (InitEvent);
++
++  Handle = NULL;
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &Handle,
++                  &gEfiSerialIoProtocolGuid,
++                  &mSerialIo,
++                  &gEfiDevicePathProtocolGuid,
++                  &mDevicePath,
++                  NULL
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  mExitBootServices      = gBS->ExitBootServices;
++  gBS->ExitBootServices  = ExitBootServicesFlush;
++  gBS->Hdr.CRC32         = 0;
++  gBS->CalculateCrc32 (gBS, gBS->Hdr.HeaderSize, &gBS->Hdr.CRC32);
++
++  Status = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, Poll, NULL, &mPollEvent);
++  if (!EFI_ERROR (Status)) {
++    Status = gBS->SetTimer (mPollEvent, TimerPeriodic, POLL_100NS);
++  }
++
++  DEBUG ((DEBUG_ERROR, "ZetaUsbSerial: log ring 0x%lx, %u bytes; polling: %r\n", (UINT64)(UINTN)mRing, Size, Status));
++  return EFI_SUCCESS;
++}
+diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.inf b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.inf
+new file mode 100644
+index 00000000..e27a98a8
+--- /dev/null
++++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.inf
+@@ -0,0 +1,45 @@
++[Defines]
++  INF_VERSION                    = 0x0001001B
++  BASE_NAME                      = ZetaUsbSerialDxe
++  FILE_GUID                      = 5B1F3A0E-7C64-4E2B-9D1A-6F0C2E8B4A71
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = ZetaUsbSerialDxeEntry
++
++[Sources]
++  ZetaUsbSerialDxe.c
++  UsbDescriptors.h
++  UsbLogControl.h
++  KernelProbe.h
++
++[Packages]
++  ArmPkg/ArmPkg.dec
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  QcomPkg/QcomPkg.dec
++  SiliciumPkg/SiliciumPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  DevicePathLib
++  MemoryAllocationLib
++  MemoryMapHelperLib
++  PrintLib
++  IoLib
++  UefiBootServicesTableLib
++  UefiRuntimeServicesTableLib
++  UefiDriverEntryPoint
++  UefiLib
++
++[Protocols]
++  gEfiUsbDeviceProtocolGuid                     ## CONSUMES
++  gEfiSerialIoProtocolGuid                      ## PRODUCES
++  gEfiDevicePathProtocolGuid                    ## PRODUCES
++
++[FixedPcd]
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferLogRingSize
++
++[Depex]
++  gEfiUsbDeviceProtocolGuid AND gEfiTimerArchProtocolGuid
+diff --git a/Platforms/Microsoft/zetaPkg/Include/APRIORI.inc b/Platforms/Microsoft/zetaPkg/Include/APRIORI.inc
+index 989e9b14..5b29c162 100644
+--- a/Platforms/Microsoft/zetaPkg/Include/APRIORI.inc
++++ b/Platforms/Microsoft/zetaPkg/Include/APRIORI.inc
+@@ -2,6 +2,7 @@ APRIORI DXE {
+   INF MdeModulePkg/Core/Dxe/DxeMain.inf
+   INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/EnvDxe/EnvDxe.inf
+ 
+   INF MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
+   INF MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntimeDxe.inf
+@@ -11,22 +12,54 @@ APRIORI DXE {
+   INF EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
+   INF ArmPkg/Drivers/TimerDxe/TimerDxe.inf
+ 
+-
+-  INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+-
++  INF Binaries/zeta/QcomPkg/Drivers/SmemDxe/SmemDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/DALSYSDxe/DALSYSDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/HWIODxe/HWIODxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/ChipInfoDxe/ChipInfoDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/PlatformInfoDxe/PlatformInfoDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/HALIOMMUDxe/HALIOMMUDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/ULogDxe/ULogDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/CmdDbDxe/CmdDbDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/PwrUtilsDxe/PwrUtilsDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/NpaDxe/NpaDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/RpmhDxe/RpmhDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/VcsDxe/VcsDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/ClockDxe/ClockDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/ICBDxe/ICBDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/ShmBridgeDxe/ShmBridgeDxeLA.inf
++  INF Binaries/zeta/QcomPkg/Drivers/TzDxe/ScmDxeLA.inf
++  INF Binaries/zeta/QcomPkg/Drivers/TLMMDxe/TLMMDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/I2CDxe/I2CDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf
+ 
+   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+   INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
+ 
+   INF FatPkg/EnhancedFatDxe/Fat.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/TzDxe/TzDxeLA.inf
+ 
+   INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/DDRInfoDxe/DDRInfoDxe.inf
++
++  INF Binaries/zeta/QcomPkg/Drivers/ResetRuntimeDxe/ResetRuntimeDxe.inf
++
++
+   INF SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+ 
++  # No PILDxe, as on the other SM8350 ports: it would load the subsystems
++  # (uefipil.cfg) a second time after the stock UEFI and ABL.
++  INF Binaries/zeta/QcomPkg/Drivers/PILProxyDxe/PILProxyDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/SPSSDxe/SPSSDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/IPCCDxe/IPCCDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/GLinkDxe/GLinkDxe.inf
++
+   INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+   INF MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
+   INF EmbeddedPkg/EmbeddedMonotonicCounter/EmbeddedMonotonicCounter.inf
+@@ -37,15 +70,17 @@ APRIORI DXE {
+   INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf
+ 
+-  INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+-
++  # Device mode only: the USB host stack (XhciPciEmulation, Xhci, UsbBus)
++  # is left out so nothing switches the port to host mode. UsbDeviceDxe and
++  # ZetaUsbSerialDxe follow by their dependencies, as in the stock order.
++  INF Binaries/zeta/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf
+ 
+   INF EmbeddedPkg/SimpleTextInOutSerial/SimpleTextInOutSerial.inf
+   INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+   INF MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+   INF MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+-
+ }
+diff --git a/Platforms/Microsoft/zetaPkg/Include/DXE.inc b/Platforms/Microsoft/zetaPkg/Include/DXE.inc
+index 901bce24..d87c8978 100644
+--- a/Platforms/Microsoft/zetaPkg/Include/DXE.inc
++++ b/Platforms/Microsoft/zetaPkg/Include/DXE.inc
+@@ -1,6 +1,7 @@
+   INF MdeModulePkg/Core/Dxe/DxeMain.inf
+   INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/EnvDxe/EnvDxe.inf
+ 
+   INF MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
+   INF MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntimeDxe.inf
+@@ -8,18 +9,26 @@
+   INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
+   INF MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/ShmBridgeDxe/ShmBridgeDxeLA.inf
++  INF Binaries/zeta/QcomPkg/Drivers/TzDxe/ScmDxeLA.inf
++  INF Binaries/zeta/QcomPkg/Drivers/TzDxe/TzDxeLA.inf
+ 
+   INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+   INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+   INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+   INF EmbeddedPkg/EmbeddedMonotonicCounter/EmbeddedMonotonicCounter.inf
+-  INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/ResetRuntimeDxe/ResetRuntimeDxe.inf
+   INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+   INF EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
+   INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+   INF ArmPkg/Drivers/ArmGicDxe/ArmGicDxe.inf
+   INF ArmPkg/Drivers/TimerDxe/TimerDxe.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/ChipInfoDxe/ChipInfoDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/PlatformInfoDxe/PlatformInfoDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/DALSYSDxe/DALSYSDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/HALIOMMUDxe/HALIOMMUDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/HWIODxe/HWIODxe.inf
+ 
+   INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+   INF zetaPkg/Drivers/ZetaBootMemoryDxe/ZetaBootMemoryDxe.inf
+@@ -31,21 +40,44 @@
+   INF FatPkg/EnhancedFatDxe/Fat.inf
+   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/CmdDbDxe/CmdDbDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/PwrUtilsDxe/PwrUtilsDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/RpmhDxe/RpmhDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/NpaDxe/NpaDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/ULogDxe/ULogDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/VcsDxe/VcsDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/ClockDxe/ClockDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/ICBDxe/ICBDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/SmemDxe/SmemDxe.inf
+   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+-
+-
+   INF EmbeddedPkg/SimpleTextInOutSerial/SimpleTextInOutSerial.inf
+   INF MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
+   INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+   INF MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
++  # Keys through the SPMI observer; the stock ButtonsDxe is left out so each
++  # press arrives once.
+   INF zetaPkg/Drivers/ZetaKeyInputDxe/ZetaKeyInputDxe.inf
+   INF MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+ 
+-  INF SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+-
+-
++  INF Binaries/zeta/QcomPkg/Drivers/I2CDxe/I2CDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf
++  INF Binaries/zeta/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/TLMMDxe/TLMMDxe.inf
+ 
+-  INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
++  INF SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
+ 
++  INF Binaries/zeta/QcomPkg/Drivers/IPCCDxe/IPCCDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/GLinkDxe/GLinkDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/PmicGlinkDxe/PmicGlinkDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/DDRInfoDxe/DDRInfoDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/UsbDeviceDxe/UsbDeviceDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/UsbMsdDxe/UsbMsdDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf
++  # The UEFI log as a USB CDC ACM serial port (/dev/ttyACM* on the PC)
++  INF zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/PILProxyDxe/PILProxyDxe.inf
++  INF Binaries/zeta/QcomPkg/Drivers/SPSSDxe/SPSSDxe.inf
+diff --git a/Platforms/Microsoft/zetaPkg/Include/RAW.inc b/Platforms/Microsoft/zetaPkg/Include/RAW.inc
+index 9192fdbc..64b91446 100644
+--- a/Platforms/Microsoft/zetaPkg/Include/RAW.inc
++++ b/Platforms/Microsoft/zetaPkg/Include/RAW.inc
+@@ -1,4 +1,19 @@
+ // Board raw files must come from the zeta stock firmware (UniXNU-zeta scripts/import-zeta-uefi.py).
++  FILE FREEFORM = 21E9BDD9-6C3F-4F10-84A5-BBEC322741F1 {
++    SECTION UI = "uefipil.cfg"
++    SECTION RAW = Binaries/zeta/RawFiles/uefipil.cfg
++  }
++
++  FILE FREEFORM = 45FE4B7C-150C-45DA-A021-4BEB2048EC6F {
++    SECTION UI = "QcomChargerCfg.cfg"
++    SECTION RAW = Binaries/zeta/RawFiles/QcomChargerCfg.cfg
++  }
++
++  FILE FREEFORM = F780C779-DD7C-47CD-BD1A-5EB414C51704 {
++    SECTION UI = "BATTERY.PROVISION"
++    SECTION RAW = Binaries/zeta/RawFiles/BATTERY.PROVISION
++  }
++
+   FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {
+     SECTION UI = "SecParti.cfg"
+     SECTION RAW = Binaries/zeta/RawFiles/SecParti.cfg
+diff --git a/Platforms/Microsoft/zetaPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Microsoft/zetaPkg/Library/MemoryMapLib/MemoryMapLib.c
+index 7b48d20b..55422885 100644
+--- a/Platforms/Microsoft/zetaPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Microsoft/zetaPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -31,7 +31,8 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
+   {"Sched Heap", 0x9F400000, 0x00400000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
+   {"FV Region", 0x9F800000, 0x00200000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
+   {"ABOOT FV", 0x9FA00000, 0x00200000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+-  {"UEFI FD", 0x9FC00000, 0x00300000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
++  {"FD Reserved", 0x9FC00000, 0x00100000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
++  {"UEFI FD", 0x9FD00000, 0x00200000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
+   {"SEC Heap", 0x9FF00000, 0x0008C000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
+   {"CPU Vectors", 0x9FF8C000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
+   {"MMU PageTables", 0x9FF8D000, 0x00003000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
+@@ -53,6 +54,7 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
+   {"dfps_data_region", 0xE3300000, 0x00100000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"Apps Hob", 0xE3400000, 0x00001000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"Pon Hob", 0xE3401000, 0x00001000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
++  {"DRAM high", 0x100000000, 0x180000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   {"IPC_ROUTER_TOP", 0x00400000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+   {"SECURITY CONTROL", 0x00780000, 0x00007000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+   {"QUP", 0x00800000, 0x00300000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+diff --git a/Platforms/Microsoft/zetaPkg/zeta.dsc b/Platforms/Microsoft/zetaPkg/zeta.dsc
+index 968c488e..4c4f0f81 100644
+--- a/Platforms/Microsoft/zetaPkg/zeta.dsc
++++ b/Platforms/Microsoft/zetaPkg/zeta.dsc
+@@ -25,14 +25,6 @@
+   FLASH_DEFINITION               = zetaPkg/zeta.fdf
+   USE_CUSTOM_DISPLAY_DRIVER      = 0
+ 
+-  #
+-  # 0 = Mu drivers only. ABL's splash keeps scanning out, so the boot
+-  #     manager is visible without any vendor hardware driver.
+-  # The stock vendor hardware drivers (SMEM, clocks, RPMh, UFS, USB, display)
+-  # are imported by UniXNU-zeta but not wired into this platform yet.
+-  #
+-  ZETA_VENDOR_HW                 = 0
+-
+   #
+   # 0 = SM8350
+   # 1 = SM8350-AB
+@@ -42,9 +34,6 @@
+ 
+ !include LahainaPkg/LahainaPkg.dsc.inc
+ 
+-!if $(ZETA_VENDOR_HW) != 0
+-  !error The stock vendor driver set is not ported to zeta yet
+-!endif
+ !if $(USE_CUSTOM_DISPLAY_DRIVER) != 0
+   !error The stock DisplayDxe chain needs the vendor driver set
+ !endif
+@@ -80,16 +69,17 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|1344
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|1892
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
+-  # Pause per log line so a video of the screen shows what loads last.
+-  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|30000
++  # The whole log also goes to the USB serial port (ZetaUsbSerialDxe), so the
++  # screen no longer pauses per line for a video.
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferLogRingSize|0x100000
+ 
+   #
+   # Platform PEI
+   #
+   gQcomPkgTokenSpaceGuid.PcdPlatformType|"LA"
+-  # Without the stock vendor drivers nothing reads the XBL HOBs, and the
+-  # stock UEFI's leftover FD window must not be scanned (sheng int-103).
+-  gQcomPkgTokenSpaceGuid.PcdBuildXblHobs|FALSE
++  # PcdBuildXblHobs keeps its default (TRUE): the stock vendor drivers need
++  # the scheduler of the stock XBL core in "FD Reserved".
+ 
+ [LibraryClasses]
+   #
+@@ -107,8 +97,12 @@
+   UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+   zetaPkg/Drivers/ZetaBootMemoryDxe/ZetaBootMemoryDxe.inf
+   zetaPkg/Drivers/ZetaKeyInputDxe/ZetaKeyInputDxe.inf
++  zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.inf
++  zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.inf
+   # Bring-up probe, in the FV and started from a payload volume entry
+   zetaPkg/Application/ZetaMemInfo/ZetaMemInfo.inf
++  # Boot log viewer, in the FV and started from a payload volume entry
++  zetaPkg/Application/ZetaLogView/ZetaLogView.inf
+   DarwinBootPkg/Driver/DarwinBoot.inf
+ 
+ [LibraryClasses]
+diff --git a/Platforms/Microsoft/zetaPkg/zeta.fdf b/Platforms/Microsoft/zetaPkg/zeta.fdf
+index 9fc9a6d9..b998cd6e 100644
+--- a/Platforms/Microsoft/zetaPkg/zeta.fdf
++++ b/Platforms/Microsoft/zetaPkg/zeta.fdf
+@@ -88,6 +88,10 @@ READ_LOCK_STATUS   = TRUE
+   INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+   INF SiliciumPkg/Drivers/SmBiosTableDxe/SmBiosTableDxe.inf
+ 
++  # ACPI table driver: its SDT protocol is in the dependency of the stock
++  # UsbConfigDxe. No tables are installed.
++  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
++
+   # UniXNU
+   INF UniXNUPkg/Application/UniXNU/UniXNU.inf
+   INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+@@ -95,6 +99,8 @@ READ_LOCK_STATUS   = TRUE
+   # Bring-up probe: Secure Boot (enrolled by SecureBootHandler) only runs
+   # unsigned images from the FV; start it with a UniXNU entry "fv:<FILE_GUID>"
+   INF zetaPkg/Application/ZetaMemInfo/ZetaMemInfo.inf
++  # Boot log viewer (the in-memory log ring), started the same way
++  INF zetaPkg/Application/ZetaLogView/ZetaLogView.inf
+ 
+   # Device Tree
+   #INF EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.inf
+diff --git a/Resources/Configs/zeta.toml b/Resources/Configs/zeta.toml
+index b60cd0c1..f21b7326 100644
+--- a/Resources/Configs/zeta.toml
++++ b/Resources/Configs/zeta.toml
+@@ -1,8 +1,10 @@
+ #
+ # Microsoft Surface Duo 2 (zeta), SM8350
+ #
+-# The FD window is the stock one: XBL's UEFI segment and the stock uefiplat.cfg
+-# "UEFI FD" region are both 0x9FC00000, 0x300000 bytes. Header v1 with an
++# XBL's UEFI segment and the stock uefiplat.cfg "UEFI FD" region are both
++# 0x9FC00000, 0x300000 bytes. The first 0x100000 bytes stay "FD Reserved": the
++# stock XBL core is still there after ABL and the vendor drivers use its
++# scheduler (PcdBuildXblHobs). This FD takes the rest. Header v1 with an
+ # appended DTB is what the other SM8350 Android 11 boards (venus, q2q) use with
+ # the same ABL family; the stock boot image is v3.
+ #
+@@ -17,8 +19,8 @@ requires_kernel_header = true
+ # UEFI FD Configs
+ #
+ [uefi_fd]
+-base = 0x9FC00000
+-size = 0x300000
++base = 0x9FD00000
++size = 0x200000
+ 
+ #
+ # Android Boot Image Kernel Configs
+diff --git a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c
+index 94324998..0e1a3642 100644
+--- a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c
++++ b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c
+@@ -21,10 +21,41 @@
+ //
+ STATIC ARM_SMMU_V2_DEVICE SmmuDevice;
+ 
++VOID
++ArmSmmuInvalidateTlb ()
++{
++  // Invalidate all Non-Secure Non-Hyp TLB Entries
++  ArmSmmuGr0Write (&SmmuDevice, ARM_SMMU_GR0_TLBIALLNSNH, 0);
++
++  // Start a global TLB Sync
++  ArmSmmuGr0Write (&SmmuDevice, ARM_SMMU_GR0_sTLBGSYNC, 0);
++
++  // Wait up to 1s for the Sync to complete
++  for (UINTN i = 0; i < 1000000; i++) {
++    if (!(ArmSmmuGr0Read (&SmmuDevice, ARM_SMMU_GR0_sTLBGSTATUS) & sTLBGSTATUS_GSACTIVE)) {
++      break;
++    }
++
++    MicroSecondDelay (1);
++  }
++}
++
+ VOID
+ ArmSmmuDisableContextBank (IN UINT32 ContextBankIndex)
+ {
+   UINT32 FaultStatus;
++  UINT32 Sctlr;
++
++  // Turn off Translation, waiting up to 10ms for it to take Effect
++  Sctlr = ArmSmmuCbRead (&SmmuDevice, ContextBankIndex, ARM_SMMU_CB_SCTLR);
++  ArmSmmuCbWrite (&SmmuDevice, ContextBankIndex, ARM_SMMU_CB_SCTLR, Sctlr & ~SCTLR_M);
++  for (UINTN i = 0; i < 1000; i++) {
++    if (!(ArmSmmuCbRead (&SmmuDevice, ContextBankIndex, ARM_SMMU_CB_SCTLR) & SCTLR_M)) {
++      break;
++    }
++
++    MicroSecondDelay (10);
++  }
+ 
+   // Clear Page Table Base Addresses
+   ArmSmmuCbWrite64 (&SmmuDevice, ContextBankIndex, ARM_SMMU_CB_TTBR0, 0);
+@@ -177,8 +208,8 @@ ArmSmmuDetachAll (
+     ArmSmmuGr0Write (&SmmuDevice, ARM_SMMU_GR0_SMR (i), Smr);
+   }
+ 
+-  // Invalidate TLB
+-  ArmInvalidateTlb ();
++  // Invalidate the SMMU TLB, not the CPU one
++  ArmSmmuInvalidateTlb ();
+ 
+   // Go thru all Context Banks
+   for (UINT32 i = 0; i < SmmuDevice.NumContextBanks; i++) {
+@@ -201,6 +232,9 @@ ArmSmmuDetachAll (
+     // Free Context Bank
+     ArmSmmuFreeContextBank (i);
+   }
++
++  // Drop Entries cached for the freed Context Banks
++  ArmSmmuInvalidateTlb ();
+ }
+ 
+ VOID
+diff --git a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/SmmuV2.h b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/SmmuV2.h
+index 81cd715a..e0738204 100644
+--- a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/SmmuV2.h
++++ b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/SmmuV2.h
+@@ -24,6 +24,14 @@
+ #define ARM_SMMU_GR0_ID0 0x20
+ #define ARM_SMMU_GR0_ID1 0x24
+ 
++//
++// TLB Maintenance
++//
++#define ARM_SMMU_GR0_TLBIALLNSNH  0x68
++#define ARM_SMMU_GR0_sTLBGSYNC    0x70
++#define ARM_SMMU_GR0_sTLBGSTATUS  0x74
++#define sTLBGSTATUS_GSACTIVE      (1 << 0)
++
+ //
+ // Page Selector Constants
+ //
+@@ -41,6 +49,7 @@
+ //
+ // Context Bank Registers
+ //
++#define ARM_SMMU_CB_SCTLR 0x0
+ #define ARM_SMMU_CB_TTBR0 0x20
+ #define ARM_SMMU_CB_TTBR1 0x28
+ #define ARM_SMMU_CB_TCR   0x30
+@@ -63,6 +72,11 @@
+ #define S2CR_TYPE_MASK   0x3
+ #define S2CR_TYPE_FAULT  2
+ 
++//
++// SCTLR Bits
++//
++#define SCTLR_M (1 << 0)
++
+ //
+ // ID Register Fields
+ //
+diff --git a/Silicon/Silicium/SiliciumPkg/Include/Library/FrameBufferLogRing.h b/Silicon/Silicium/SiliciumPkg/Include/Library/FrameBufferLogRing.h
+new file mode 100644
+index 00000000..0029d7d0
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Include/Library/FrameBufferLogRing.h
+@@ -0,0 +1,38 @@
++#ifndef _FRAME_BUFFER_LOG_RING_H_
++#define _FRAME_BUFFER_LOG_RING_H_
++
++#include <Uefi.h>
++
++//
++// Copy of the early frame buffer log in memory, for a platform driver that
++// sends it somewhere else (a USB serial port). Every SerialPortWrite appends
++// to it while PcdFrameBufferLogRingSize is not zero; a reader keeps its own
++// position and compares it with Head.
++//
++// The ring lives at the end of the "Display Reserved" region, below the page
++// with the log cursor and the geometry hand-off and past the scanned-out
++// frame buffer. SEC clears that region at start, so Magic is only set by
++// this boot.
++//
++#define FB_LOG_RING_MAGIC  0x474E4952  // "RING"
++
++typedef struct {
++  UINT32  Magic;
++  UINT32  Size;   // Bytes of Data
++  UINT64  Head;   // Bytes ever written; the newest byte is Data[(Head - 1) % Size]
++  UINT8   Data[];
++} FB_LOG_RING;
++
++STATIC inline
++FB_LOG_RING *
++FrameBufferLogRing (
++  IN EFI_PHYSICAL_ADDRESS  FbBase,
++  IN UINT64                FbLength,
++  IN UINT32                Size)
++{
++  EFI_PHYSICAL_ADDRESS  End = FbBase + FbLength - SIZE_4KB;
++
++  return (FB_LOG_RING *)(UINTN)((End - sizeof (FB_LOG_RING) - Size) & ~(EFI_PHYSICAL_ADDRESS)(SIZE_4KB - 1));
++}
++
++#endif /* _FRAME_BUFFER_LOG_RING_H_ */
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
+index 68af9f34..66b566b9 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
+@@ -5,6 +5,7 @@
+ #include <Library/TimerLib.h>
+ 
+ #include <Library/FrameBufferHandoff.h>
++#include <Library/FrameBufferLogRing.h>
+ 
+ #include "FrameBuffer.h"
+ #include "Font.h"
+@@ -293,6 +294,37 @@ LoadGeometry (
+   }
+ }
+ 
++STATIC
++VOID
++WriteLogRing (
++  IN EFI_PHYSICAL_ADDRESS  FbBase,
++  IN UINT64                FbLength,
++  IN UINT8                *Buffer,
++  IN UINTN                 NumberOfBytes)
++{
++  UINT32       Size = FixedPcdGet32 (PcdFrameBufferLogRingSize);
++  FB_LOG_RING *Ring;
++
++  // Ring disabled
++  if (Size == 0) {
++    return;
++  }
++
++  // Start the Ring on the first Write of this Boot
++  Ring = FrameBufferLogRing (FbBase, FbLength, Size);
++  if (Ring->Magic != FB_LOG_RING_MAGIC || Ring->Size != Size) {
++    Ring->Size  = Size;
++    Ring->Head  = 0;
++    Ring->Magic = FB_LOG_RING_MAGIC;
++  }
++
++  // Append, overwriting the oldest Bytes
++  for (UINTN i = 0; i < NumberOfBytes; i++) {
++    Ring->Data[Ring->Head % Size] = Buffer[i];
++    Ring->Head++;
++  }
++}
++
+ UINTN
+ EFIAPI
+ SerialPortWrite (
+@@ -320,6 +352,9 @@ SerialPortWrite (
+     ArmDisableInterrupts ();
+   }
+ 
++  // Keep a Copy for other Log Consumers
++  WriteLogRing (FbBase, FbLength, Buffer, NumberOfBytes);
++
+   // Write Debug Message to Frame Buffer
+   for (UINTN i = 0; i < NumberOfBytes; i++) {
+     WriteFrameBuffer (FbBase, FbLength, *Buffer++);
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
+index a051e4b5..f3935794 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
+@@ -28,3 +28,4 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferFontScale
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferFreezeWhenFull
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferLogRingSize
+diff --git a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
+index 6f9dcded..d50bfd5f 100644
+--- a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
++++ b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
+@@ -27,6 +27,8 @@
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|0|UINT32|0x0000A003
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferFontScale|0|UINT8|0x0000A004
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferFreezeWhenFull|FALSE|BOOLEAN|0x0000A005
++  # Bytes of the in-memory copy of the log (Library/FrameBufferLogRing.h); 0 = none
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferLogRingSize|0|UINT32|0x0000A006
+ 
+   #
+   # Timer

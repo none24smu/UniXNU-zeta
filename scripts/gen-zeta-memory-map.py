@@ -19,7 +19,11 @@ Rules:
     one starts and keeps any tail past it, since every descriptor becomes its own resource HOB;
   * the DRAM above 4 GiB (HIGH_DRAM) is one conventional memory descriptor, as sheng's map gives UEFI its
     second bank: stock uefiplat.cfg stops at 4 GiB and ZetaBootMemoryDxe adds only what the MMU setup
-    maps, so without it DarwinBoot's owned window cannot be larger than the biggest run below 4 GiB.
+    maps, so without it DarwinBoot's owned window cannot be larger than the biggest run below 4 GiB;
+  * the stock "UEFI FD" region is split: its first FD_RESERVED bytes become "FD Reserved" and the rest
+    is "UEFI FD", the window of this firmware. After ABL the stock XBL core is still in that first part,
+    and PcdBuildXblHobs scans "FD Reserved" for the HOB function of its scheduler interface, which the
+    stock vendor drivers need.
 Output: ../uefi-zeta/Platforms/Microsoft/zetaPkg/Library/MemoryMapLib/MemoryMapLib.c
 """
 import csv
@@ -42,7 +46,11 @@ HOB_ONLY = ('HobOnlyNoCacheSetting', 'MEM_RES', 'UNCACHEABLE', 'Reserv', 'UNCACH
 HIGH_DRAM = (0x100000000, 0x180000000)
 CONVENTIONAL = ('AddMem', 'SYS_MEM', 'SYS_MEM_CAP', 'Conv', 'WRITE_BACK_XN')
 NAME_BYTES = 31
-LOOKED_UP = ('Display Reserved',)  # SEC, SimpleFb and the frame-buffer log find the splash buffer by this name
+LOOKED_UP = ("Display Reserved",)  # SEC, SimpleFb and the frame-buffer log find the splash buffer by this name
+# The stock SEC core (XBL core with the scheduler) is the file at 0x1000-0x43000 of the stock FD
+# (.cache/firmware/zeta/uefi.fd.report.txt); its HOB function is at 0x26D40 and 0x26DF8. Like the
+# other SM8350 ports (venus), 1 MiB is kept, since what the core uses past its file is not known.
+FD_RESERVED = 0x100000
 
 
 def section(text, name):
@@ -135,6 +143,10 @@ def render():
             continue
         for number, (start, end) in enumerate(pieces):
             descriptors.append((f'{row["name"]} gap{number}', start, end - start, row['attrs']))
+    fd = next(item for item in descriptors if item[0] == 'UEFI FD')
+    descriptors.remove(fd)
+    descriptors.append(('FD Reserved', fd[1], FD_RESERVED, fd[3]))
+    descriptors.append(('UEFI FD', fd[1] + FD_RESERVED, fd[2] - FD_RESERVED, fd[3]))
     descriptors.append(('DRAM high', *HIGH_DRAM, CONVENTIONAL))
     descriptors.sort(key=lambda item: item[1])
     for index, (name, base, size, _) in enumerate(descriptors):

@@ -21,6 +21,22 @@ XBL = cache / 'xbl_b.img'
 XBL_SHA256 = 'cefd8ed5700d46c223188dce35f8701b99688938c9c7dcf502b95e02fae5b7e9'
 FV_ADDRESS = 0x9fc00000
 FV_BYTES = 0x300000
+# Byte patches for modules that run a second time after ABL: (file offset, stock bytes, new bytes).
+# ClockDxe, as in DuoWoA mu_andromeda_platforms (same BOOT.MXF.1.0-00893 build): the stock driver
+# enables the DCD dependencies again, which resets MDSS and the display loses the frame buffer.
+# 0x300c/0x301c end the dependency list scan at 0x203/0x204 instead of 0x237/0x238, and the
+# enable call at 0xbb4c becomes a NOP.
+# PmicDxeLa: the external I2C (AUX) PMIC is already powered, its detection fails and the driver
+# takes the error path that resets the board; 0x13a74 'cbz w8' becomes 'b' past that path.
+# FeatureEnablerDxe: TZ already runs the feature enabler applet and starting it again resets the
+# board; the start call at 0x2348 becomes 'mov x0, #0' (success).
+PATCHES = {
+    'ClockDxe': [(0x300c, '3fdd0871', '3f0d0871'),
+                 (0x301c, '3fe10871', '3f110871'),
+                 (0xbb4c, '03eaff97', '1f2003d5')],
+    'PmicDxeLa': [(0x13a74, '48020034', '12000014')],
+    'FeatureEnablerDxe': [(0x2348, '00013fd6', '000080d2')],
+}
 xbl = XBL.read_bytes()
 if hashlib.sha256(xbl).hexdigest() != XBL_SHA256:
     raise SystemExit('XBL input differs from the pinned dump; run scripts/extract-files.py')
@@ -48,7 +64,7 @@ if not image.exists() or image.read_bytes() != segment:
 source_sha256 = hashlib.sha256(segment).hexdigest()
 dump = image.with_name(image.name + '.dump')
 if not dump.exists():
-    subprocess.run([str(ROOT / 'build/tools/uefiextract/uefiextract'), str(image), 'all'], check=True)
+    subprocess.run([shutil.which('UEFIExtract') or shutil.which('uefiextract') or 'UEFIExtract', str(image), 'all'], check=True)
 output = firmware / 'uefi-binaries'
 output.mkdir(exist_ok=True)
 modules = []
@@ -122,6 +138,15 @@ for info in dump.rglob('info.txt'):
         if relative.is_absolute() or '..' in relative.parts or '/' in module or '\\' in module:
             raise ValueError('Unexpected module build path')
         destination = output / relative
+        stock_sha256 = hashlib.sha256(code).hexdigest()
+        if module in PATCHES:
+            code = bytearray(code)
+            for offset, old, new in PATCHES[module]:
+                old, new = bytes.fromhex(old), bytes.fromhex(new)
+                if code[offset:offset + len(old)] != old:
+                    raise SystemExit(f'{module}: unexpected bytes at {offset:#x}; not the patched build')
+                code[offset:offset + len(new)] = new
+            code = bytes(code)
         put(destination / f'{module}.efi', code)
         binary_type = 'PE32' if code_type == 'PE32 image' else 'TE'
         depex = sections.get('DXE dependency')
@@ -137,6 +162,7 @@ for info in dump.rglob('info.txt'):
         modules.append({'ui': ui, 'guid': guid, 'module_type': types[entry['Subtype']],
                         'inf': str(relative / f'{module}.inf'),
                         'sha256': hashlib.sha256(code).hexdigest(),
+                        'stock_sha256': stock_sha256, 'patched': module in PATCHES,
                         'depex_sha256': hashlib.sha256(depex).hexdigest() if depex is not None else None})
     elif entry.get('Subtype') == 'Freeform' and 'Raw' in sections:
         relative = Path(ui.replace('\\', '/').replace(' ', '_'))
@@ -152,7 +178,8 @@ manifest = {'source_sha256': source_sha256, 'source_xbl_sha256': XBL_SHA256,
 stock_config = output / 'RawFiles/uefiplat.cfg'
 if stock_config.exists():
     shutil.copyfile(stock_config, firmware / 'uefiplat.cfg')
-link = ROOT / '../uefi-zeta/Binaries/zeta'
+link = Path(os.environ.get('UNIXNU_UEFI') or ROOT / '../uefi-zeta') / 'Binaries/zeta'
+link.parent.mkdir(exist_ok=True)
 if link.parent.is_dir():
     if not link.exists() and not link.is_symlink():
         link.symlink_to(os.path.relpath(output, link.parent), target_is_directory=True)

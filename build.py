@@ -342,7 +342,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 commands = parser.add_subparsers(dest='command', required=True)
 for name in ('compile', 'kdk', 'ipsw', 'ios', 'firmware', 'finish', 'image', 'boot', 'log', 'install', 'wake'):
     p = commands.add_parser(name)
-    if name == 'compile': p.add_argument('--repo', help='default: the repository this folder was cloned from'); p.add_argument('--ref', default='main')
+    if name == 'compile': p.add_argument('--repo', help='default: the repository this folder was cloned from'); p.add_argument('--ref', default='ios-27.1-24A94425')
     if name in ('kdk', 'ipsw'): p.add_argument('file', type=Path)
     if name == 'firmware': p.add_argument('dump', type=Path, help='folder with xbl_b.img and the other files in proprietary-files.txt')
     if name == 'ios': p.add_argument('--userdata-bytes', type=lambda v: int(v, 0), help='size of the userdata partition, if the phone is not connected')

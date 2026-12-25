@@ -275,7 +275,7 @@ def main():
     parser.add_argument('--port', help='specific ttyACM path (still verifies zeta identity)')
     parser.add_argument('--output', help='new capture directory (default: build/usb-log/<UTC time>)')
     parser.add_argument('--duration', type=float, default=0, help='total seconds including waiting; 0 waits until Ctrl-C')
-    parser.add_argument('--command-poll-ms', type=float, default=100, help='host command polling interval in milliseconds (1..1000)')
+    parser.add_argument('--command-poll-ms', type=float, default=3, help='host command polling interval in milliseconds (1..1000)')
     parser.add_argument('--quiet', action='store_true', help='save without echoing the device log')
     parser.add_argument('--keep-running', action='store_true', help='leave the phone running after capture')
     parser.add_argument('--device-serial', help='only this phone (its fastboot serial); default: the only Duo connected')

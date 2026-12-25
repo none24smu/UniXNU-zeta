@@ -54,7 +54,7 @@ Two folders come from your dump by hand, because their partitions differ in form
 ```sh
 fastboot flash userdata out/userdata.img            # erases the phone's data; about 16 minutes
 ./build.py log                                      # in a second terminal; leave it running
-./build.py install                                  # about an hour; restarts the phone three times and ends with iOS running
+./build.py install                                  # about 15 minutes; restarts the phone three times and ends with iOS running
 ./build.py wake                                     # a minute later: screen on; buttons and touch work for an hour
 ```
 

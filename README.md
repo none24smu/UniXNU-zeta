@@ -52,18 +52,22 @@ Two folders come from your dump by hand, because their partitions differ in form
 ## Install and start
 
 ```sh
-fastboot flash userdata out/userdata.img            # erases the phone's data
+fastboot flash userdata out/userdata.img            # erases the phone's data; about 16 minutes
 ./build.py log                                      # in a second terminal; leave it running
 ./build.py boot                                     # starts out/boot.img from RAM
-./build.py install                                  # once; about 45 minutes, can be interrupted and run again
+./build.py install                                  # once; about an hour, can be interrupted and run again
 ```
 
-Restart the phone into fastboot (hold power and volume down), run `./build.py boot` again, and when iOS is up:
+The first start waits, with a black screen, until `install` has copied the last file; then iOS starts. Give it a minute and turn the
+screen on:
 
 ```sh
 ./build.py wake                                     # screen on; buttons and touch work for an hour
 python3 scripts/zeta-userspace-shell.py --capture out/log     # a root shell inside iOS
 ```
+
+After that, every start is `./build.py log`, `./build.py boot` with the phone in fastboot (hold power and volume down), and
+`./build.py wake`. If the phone does not show up on USB within half a minute, hold power and volume down and start it again.
 
 ## How it fits together
 

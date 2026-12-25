@@ -1,6 +1,5 @@
 name: Kernel
-# Builds the iOS 27 kernel for the Surface Duo 2. Fork the repository, open Actions, run this workflow,
-# then put the artifact's file in inputs/kernel/. ./build.py fetch downloads the same file from the release.
+# Builds the iOS 27 kernel for the Surface Duo 2. ./build.py compile starts it in your fork and downloads the result.
 on:
   workflow_dispatch:
 permissions:

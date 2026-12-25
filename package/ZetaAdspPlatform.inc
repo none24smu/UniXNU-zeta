@@ -641,3 +641,88 @@ rails(uint32_t level)
 	}
 	return done != 0;
 }
+
+/* The USB PHYs' supplies as the stock USB driver votes for them (device tree hsphy@88e3000 and ssphy@88e8000: pm8350 l5, l2, l1
+ * and l6, pm8350c l1; rpmh-regulator.c's VRM registers: millivolts +0, enable +4, mode +8, high power 7). Without a vote of
+ * this processor they stay on only while somebody else's holds them. */
+static uint32_t
+rpmh_address(const char *name)
+{
+	char id[8] = { 0 };
+
+	if (cmd_db == NULL) {
+		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
+	}
+	if (!(cmd_db->magic[0] == 0xdb && cmd_db->magic[1] == 0x30 && cmd_db->magic[2] == 0x03 && cmd_db->magic[3] == 0x0c)) {
+		return 0;
+	}
+	strlcpy(id, name, sizeof(id));
+	for (unsigned s = 0; s < 8; s++) {
+		const struct cmd_db_slave *slave = &cmd_db->slave[s];
+		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
+
+		for (unsigned i = 0; slave->id != 0 && slave->count <= 512 && i < slave->count; i++) {
+			if (memcmp(entry[i].id, id, sizeof(id)) == 0) {
+				return entry[i].address;
+			}
+		}
+	}
+	return 0;
+}
+
+bool
+zeta_usb_supplies(void)
+{
+	static const struct { char name[8]; uint32_t millivolts; } supply[5] = {
+		{ "ldob5", 880 }, { "ldoc1", 1800 }, { "ldob2", 3072 }, { "ldob1", 912 }, { "ldob6", 1200 },
+	};
+	const vm_offset_t tcs_offset = RSC_TCS(RPMH_TCS);
+	uint32_t address[5], done = 0, c = 0;
+	uint64_t began;
+	vm_offset_t tcs;
+
+	for (unsigned s = 0; s < 5; s++) {
+		if ((address[s] = rpmh_address(supply[s].name)) == 0) {
+			printf("adsp: RPMh has no \"%s\": the USB supplies are not voted for\n", supply[s].name);
+			return false;
+		}
+	}
+	need(&rsc);
+	tcs = rsc.base + tcs_offset;
+	lck_mtx_lock(&rsc_lock);
+	for (unsigned i = 0; i < 200 && rd(tcs + TCS_STATUS) == 0; i++) {
+		sleep_us(100);
+	}
+	if (rd(tcs + TCS_STATUS) == 0) {
+		lck_mtx_unlock(&rsc_lock);
+		printf("adsp: TCS %u is busy: the USB supplies are not voted for\n", RPMH_TCS);
+		return false;
+	}
+	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
+	for (unsigned s = 0; s < 5; s++) {
+		const uint32_t value[3] = { supply[s].millivolts, 1, 7 };
+
+		for (unsigned r = 0; r < 3; r++, c++) {
+			wr(tcs + TCS_COMMAND(c), MSGID_WRITE_WAITED);
+			wr(tcs + TCS_COMMAND(c) + 4, address[s] + 4 * r);
+			wr(tcs + TCS_COMMAND(c) + 8, value[r]);
+		}
+	}
+	wr(tcs + TCS_WAIT_FOR_DONE, (1u << c) - 1);
+	wr(tcs + TCS_ENABLED, (1u << c) - 1);
+	settle();
+	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~TCS_TRIGGER);
+	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) | TCS_ACTIVE_MODE);
+	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) | TCS_TRIGGER);
+	began = now_us();
+	while (now_us() - began < 100000 && !(done = rd(rsc.base + RSC_IRQ_STATUS) & (1u << RPMH_TCS))) {
+		sleep_us(50);
+	}
+	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
+	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
+	wr(tcs + TCS_ENABLED, 0);
+	lck_mtx_unlock(&rsc_lock);
+	printf("adsp: the USB supplies (l5b l1c l2b l1b l6b) are %s after %llu us\n", done ? "voted for" : "NOT ANSWERED FOR",
+	    now_us() - began);
+	return done != 0;
+}

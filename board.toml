@@ -1,14 +1,10 @@
 [board]
 name = "zeta"
 soc = "SM8350"
-description = "Microsoft Surface Duo 2: experimental iPhone Duo / iOS 27 port"
+description = "Microsoft Surface Duo 2, iOS 27.1"
 kit = "zeta"                       # the package/ of this repository appears as kits/zeta in the build tree
 
-# Experimental target; not boot-qualified. Pass the supplied local archive with
-# --ipsw /path/to/iPhone19,4_27.1_24A94425_Restore.ipsw (or UNIXNU_IPSW).
-# Retain the source-built XNU 12377 and Qualcomm drivers while measuring/backporting
-# userspace requirements. The stock Apple 13432 kernel is a reference only.
-# OS and SystemOS are AEA encrypted; the userdata step does not decrypt them.
+# The iOS version. build.py handles the IPSW; UniXNU reads only the identity from here.
 [ipsw]
 product = "iPhone19,4"
 version = "27.1"
@@ -54,24 +50,17 @@ SHIP_MODE = "FALSE"
 BUILDID_STRING = "zeta-research"
 
 # Kernel: DEVELOPMENT BCM2837 from xnu-12377 with UniXNU patches/xnu-12377 (zeta_defconfig selects the script).
-# No [kernel.prelink]: do not mix the stock T8160 collection into the linked
-# Qualcomm kernel. The userspace ISA/loader gate is still open.
+# No [kernel.prelink]: ./build.py finish links the extensions from Apple's Kernel Debug Kit.
 [kernel]
 outputs = ["build/xnu-12377.121.6/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"]
 
-# Experimental payload settings. A generated ADT is not an iOS 27 boot image;
-# executable/cache conversion, trust material and userspace ABI remain gates.
+# ./build.py image builds the payload; these values are for UniXNU's own tools.
 [payload]
 volume = "ZETAESP"
 size_mib = 192
 loader = "firmware"                 # DarwinBoot is in the uefi-zeta firmware volume
-title = "zeta experimental: iPhone Duo iOS 27.1 24A94425"
+title = "iOS 27.1 (24A94425)"
 dram_size = "0x200000000"           # 0x80000000..0x280000000; ABL /memory read on the phone (zetaPkg PORTING.md)
-# The full-stock Data builder generates the three minimal completion plists by
-# default. Do not reapply the generic payload --skip-setup postprocessor: that
-# older helper also writes SpringBoard/watchdog and managed-configuration keys.
-# panic_screen needs scripts/patch-xnu-entry-probe.py, which only sheng has; it is off until the kernel step.
-# Trust material must match the converted userspace, not the untouched IPSW.
 kernel_args = ["-v", "serial=3", "debug=0x14e"]
 
 [payload.adt]

@@ -85,7 +85,7 @@ The first native kernel build and EL0 experiment are pending. Execute-permission
 and writable-code races are not generally qualified: the current limited target
 is signed immutable text; double fetching does not solve arbitrary JIT races.
 
-The baseline-arm64 `experimental/isa-compat` probe contains32 independently
+A baseline-arm64 probe (in the history of this repository) contains 32 independently
 LLVM-checked CSSC encodings with nine edge values each, preserves/tests NZCV,
 uses signal recovery for missing features, and records native csops platform
 status/CDHash. Separate same-CDHash basenames allow mode1-denied/mode2-allowed

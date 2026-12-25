@@ -1,0 +1,56 @@
+name: Kernel
+# Builds the iOS 27 kernel for the Surface Duo 2. Fork the repository, open Actions, run this workflow,
+# then put the artifact's file in inputs/kernel/. ./build.py fetch downloads the same file from the release.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      DEVICE_DIR: ${{ github.workspace }}/device
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: none24smu/UniXNU
+          ref: b1d4ffce904c3e7b7dcb0a8daa42aecb096f6a1a
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install host tools
+        run: |
+          brew install cmake ninja unifdef llvm mtools dtc
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+      - name: Use the fork for the NativeMetal commit its own repository no longer has
+        run: git config --global url.https://github.com/none24smu/UniXNU.git.insteadOf https://github.com/UniXNU/NativeMetal.git
+      - name: Fetch the pinned sources
+        run: |
+          ./unixnu defconfig zeta_defconfig -D "$DEVICE_DIR"
+          ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily -D "$DEVICE_DIR"
+      - name: Prepare
+        run: bash "$DEVICE_DIR/ci/pre-build.sh"
+      - name: Build
+        run: ./unixnu build kernel
+      - name: Check
+        run: bash "$DEVICE_DIR/ci/post-build.sh"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: out/zeta/kernel/mach.development.bcm2837.unstripped.noctf
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-logs
+          path: out/zeta/logs/**
+          include-hidden-files: true
+          if-no-files-found: ignore

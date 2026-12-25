@@ -31,7 +31,7 @@ def verify_bootloader(args, event):
     deadline = time.monotonic() + args.bootloader_timeout
     while time.monotonic() < deadline:
         try:
-            result = subprocess.run(['fastboot', '-s', args.device_serial, 'getvar', 'product'],
+            result = subprocess.run(['fastboot', *(['-s', args.device_serial] if args.device_serial else []), 'getvar', 'product'],
                                     capture_output=True, text=True, timeout=min(2, max(.1, deadline-time.monotonic())))
             if result.returncode == 0:
                 if 'product: surfaceduo2' not in result.stdout + result.stderr:
@@ -131,7 +131,7 @@ def fastboot_present(serial):
         try:
             if ((device/'idVendor').read_text().strip() == '045e' and
                     (device/'idProduct').read_text().strip() == '0c2f' and
-                    (device/'serial').read_text().strip() == serial):
+                    (serial is None or (device/'serial').read_text().strip() == serial)):
                 return True
         except OSError:
             pass
@@ -278,7 +278,7 @@ def main():
     parser.add_argument('--command-poll-ms', type=float, default=100, help='host command polling interval in milliseconds (1..1000)')
     parser.add_argument('--quiet', action='store_true', help='save without echoing the device log')
     parser.add_argument('--keep-running', action='store_true', help='leave the phone running after capture')
-    parser.add_argument('--device-serial', default='0F00EFK214800A', help='Duo fastboot serial to verify after reset')
+    parser.add_argument('--device-serial', help='only this phone (its fastboot serial); default: the only Duo connected')
     parser.add_argument('--bootloader-timeout', type=float, default=30, help='seconds to wait for verified fastboot return')
     args = parser.parse_args()
     if not 1 <= args.command_poll_ms <= 1000:

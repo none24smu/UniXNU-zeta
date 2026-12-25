@@ -1,0 +1,97 @@
+name: Userland
+# Builds the open-source programs that run inside iOS: the Metal plugin with its Turnip driver, the USB shell and the
+# display and input helper. phone/package.py turns the two artifacts into inputs/userland/.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: userland-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: zeta
+      - uses: actions/checkout@v4
+        with:
+          repository: none24smu/UniXNU
+          ref: ed9fd9af603c3b11ce0b98bc1dab458e607bd99e
+          path: unixnu
+      - name: Check out the GPU submodules
+        run: git -C unixnu submodule update --init --depth 1 drivers/NativeAdreno drivers/NativeMetal drivers/NativeMobileDisplay kits/AdrenoPM4 kits/ArmSmmu4K
+      - name: Restore GPU compiler work
+        uses: actions/cache/restore@v4
+        id: gpu_cache
+        with:
+          path: |
+            unixnu/.cache/mesa-work
+            unixnu/.cache/gpu-reference/metal2vulkan
+            unixnu/build/mesa-tu
+            unixnu/build/mesa-tu-ios
+            unixnu/build/m2v-target
+          key: gpu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('unixnu/scripts/data/adreno-compiler-inputs.json', 'unixnu/scripts/data/gpu-metal-vulkan-inputs.json', 'unixnu/patches/mesa/*.patch') }}-${{ github.run_id }}
+          restore-keys: |
+            gpu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('unixnu/scripts/data/adreno-compiler-inputs.json', 'unixnu/scripts/data/gpu-metal-vulkan-inputs.json', 'unixnu/patches/mesa/*.patch') }}-
+            gpu-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build Turnip, the Metal bridge and the plugin
+        run: bash zeta/scripts/ci-gpu-userland.sh unixnu zeta "$RUNNER_TEMP/gpu-userland"
+      - name: Save GPU compiler work
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            unixnu/.cache/mesa-work
+            unixnu/.cache/gpu-reference/metal2vulkan
+            unixnu/build/mesa-tu
+            unixnu/build/mesa-tu-ios
+            unixnu/build/m2v-target
+          key: ${{ steps.gpu_cache.outputs.cache-primary-key }}
+      - name: Upload the plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-userland
+          path: ${{ runner.temp }}/gpu-userland
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload the build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-userland-logs
+          path: |
+            unixnu/.cache/*.log
+            unixnu/build/native-metal-bridge/*.log
+            unixnu/build/zeta-heap-aliasing/*.log
+            unixnu/build/turnip-darwin-host/*.log
+            unixnu/build/zeta-display-cache/*.log
+            unixnu/build/zeta-surface-planes/*.log
+            unixnu/build/zeta-blit-subresources/*.log
+            unixnu/build/zeta-msaa-resolve/*.log
+            unixnu/build/zeta-submit-pressure/*.log
+            unixnu/build/mesa-tu*/meson-logs/*.txt
+          if-no-files-found: ignore
+          retention-days: 7
+  shell:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the USB shell
+        run: python3 shell/build.py --output "$RUNNER_TEMP/shell"
+      - name: Build the display and input helper
+        run: python3 shell/build-display-control.py --output "$RUNNER_TEMP/shell-helper" && cp "$RUNNER_TEMP/shell-helper/display-control" "$RUNNER_TEMP/shell/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shell
+          path: |
+            ${{ runner.temp }}/shell/ZetaDash
+            ${{ runner.temp }}/shell/ZetaShellAgent
+            ${{ runner.temp }}/shell/display-control
+          if-no-files-found: error

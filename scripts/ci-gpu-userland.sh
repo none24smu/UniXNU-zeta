@@ -16,6 +16,8 @@ mkdir -p "$OUT"
 for module in NativeAdreno NativeMetal NativeMobileDisplay; do
   for patch in "$Z"/package/"$module"-*.patch; do
     [ -f "$patch" ] || continue
+    # Kernel side only: the plugin on the phone was built without it.
+    case "$patch" in */NativeAdreno-zzzzzz-cache-batch.patch) continue;; esac
     patch -p1 --forward -d "$U/drivers/$module" -i "$patch"
   done
 done
@@ -96,6 +98,7 @@ HOST_RUST_TARGET=$(python3 -c 'import platform; print({"arm64":"aarch64-apple-da
 rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios --target "$HOST_RUST_TARGET"
 
 cd "$U"
+python3 scripts/check-turnip-submit-backpressure.py --output build/zeta-submit-pressure
 python3 scripts/build-turnip-darwin.py --target host
 python3 scripts/build-turnip-darwin.py --target ios
 # The priming-cache control links this library, so build it before running the
@@ -107,6 +110,8 @@ python3 scripts/check-turnip-darwin-host.py --skip-unavailable-ui-recipes
 python3 "$Z/scripts/check-zeta-heap-aliasing.py" "$U"
 python3 "$Z/scripts/check-zeta-display-cache.py" "$U"
 python3 "$Z/scripts/check-zeta-surface-planes.py" "$U"
+python3 "$Z/scripts/check-zeta-blit-subresources.py" "$U"
+python3 "$Z/scripts/check-zeta-msaa-resolve.py" "$U"
 python3 scripts/build-adreno-metal-plugin.py
 
 cp -R build/adreno-metal-plugin/. "$OUT/"
@@ -114,4 +119,26 @@ cp build/zeta-heap-aliasing/host.log "$OUT/heap-aliasing-host.log"
 cp build/zeta-heap-aliasing/negative-control.log "$OUT/heap-aliasing-negative-control.log"
 cp build/zeta-display-cache/*.log "$OUT/"
 cp build/zeta-surface-planes/host.log "$OUT/surface-planes-host.log"
+cp build/zeta-blit-subresources/host.log "$OUT/blit-subresources-host.log"
+cp build/zeta-blit-subresources/negative-control.log "$OUT/blit-subresources-negative-control.log"
+cp build/zeta-msaa-resolve/host.log "$OUT/msaa-resolve-host.log"
+cp build/zeta-msaa-resolve/negative-control.log "$OUT/msaa-resolve-negative-control.log"
+cp build/zeta-submit-pressure/fixed.log "$OUT/submit-pressure-host.log"
+cp build/zeta-submit-pressure/old.log "$OUT/submit-pressure-negative-control.log"
+# Carry the board's verified discovery policy with every later GPU build. Image
+# preparation consumes this snapshot rather than silently inheriting an old seed.
+python3 - "$Z/package/graphics-userland-profile.json" "$OUT" "$Z" "$U" <<'PYPROFILE'
+import json,pathlib,sys,subprocess,os
+source=pathlib.Path(sys.argv[1]);out=pathlib.Path(sys.argv[2])
+profile=json.loads(source.read_text());clients=profile['metal_clients']
+assert clients and len(clients)==len(set(clients)) and '*' not in clients
+assert all(name and not any(c.isspace() for c in name) for name in clients)
+(out/'graphics-userland-profile.json').write_text(json.dumps(profile,indent=2)+'\n')
+(out/'NativeAdrenoMetal.clients').write_text(''.join(name+'\n' for name in clients))
+revision=lambda path:subprocess.check_output(['git','-C',path,'rev-parse','HEAD'],text=True).strip()
+(out/'build-run.json').write_text(json.dumps({
+    'run':os.environ.get('GITHUB_RUN_ID'), 'device_source':revision(sys.argv[3]),
+    'unixnu_source':revision(sys.argv[4]), 'result':'build-and-host-controls-passed'
+},indent=2)+'\n')
+PYPROFILE
 (cd "$OUT" && find . -type f | sort > files.txt)

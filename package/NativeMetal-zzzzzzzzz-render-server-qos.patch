@@ -7,9 +7,9 @@ index c5f38b5..83844b9 100644
  #include <mutex>
  #include <pthread.h>
 +#include <pthread/qos.h>
+ #include <unistd.h>
  #include <string>
  #include <unordered_map>
- #include <vector>
 @@ -1199,10 +1200,18 @@ static void completed(void *context) {
   [commandBuffer finish];
  }

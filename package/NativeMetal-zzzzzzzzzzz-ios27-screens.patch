@@ -1,0 +1,1188 @@
+--- a/bridge/FrontendChecks.h
++++ b/bridge/FrontendChecks.h
+@@ -379,7 +379,7 @@
+                 }
+                 CHECK(!dispatch_semaphore_wait(notified, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) && heard >= 3,
+                       "listener notification %llu", (unsigned long long)heard);
+-                CHECK([event waitUntilSignaledValue:3 timeoutMS:10], "waitUntilSignaledValue");
++                CHECK([(id)event waitUntilSignaledValue:3 timeoutMS:10], "waitUntilSignaledValue");
+             }
+         }
+         step(r, 0x660b);
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -78,6 +78,7 @@
+ 
+ struct NmbTextureDescriptor {
+     uint64_t type, format, width, height, depth, levels, samples, array_length, usage, options;
++    uint64_t rotation;  /* MTLTextureDescriptor.rotation: how a pass over a surface is turned when it is stored; 0 elsewhere */
+ };
+ /* Heaps: type 0 automatic / 1 placement; offset UINT64_MAX asks an automatic heap to place the resource. */
+ NmbHeap *nmb_heap_new(NmbDevice *, uint64_t type, uint64_t size, uint64_t options);
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -714,6 +714,7 @@
+     pub array_length: u64,
+     pub usage: u64,
+     pub options: u64,
++    pub rotation: u64,
+ }
+ 
+ pub struct NmbTexture(Texture);
+@@ -731,6 +732,9 @@
+     out.array_length = d.array_length;
+     out.usage = raw::<TextureUsage>(d.usage, "texture usage")?;
+     out.resource_options = options(d.options)?;
++    // Only a framebuffer-only texture over a surface is turned; the runtime stores its passes as Apple's GPUs do.
++    out.rotation = d.rotation;
++    out.framebuffer_only = d.rotation != 0;
+     Ok(out)
+ }
+ 
+@@ -867,6 +871,7 @@
+             array_length: t.array_length(),
+             usage: t.usage().as_raw() as u64,
+             options: t.resource_options().raw(),
++            rotation: t.rotation(),
+         };
+         Ok(())
+     })
+--- a/bridge/patches/0018-program-scope-bindings.patch
++++ b/bridge/patches/0018-program-scope-bindings.patch
+@@ -0,0 +1,952 @@
++diff --git a/crates/metal2vulkan-air/src/abi/args.rs b/crates/metal2vulkan-air/src/abi/args.rs
++index 8933be620..3828f165d 100644
++--- a/crates/metal2vulkan-air/src/abi/args.rs
+++++ b/crates/metal2vulkan-air/src/abi/args.rs
++@@ -5,19 +5,19 @@
++ //! set of attributes and requires some of them.
++ 
++ use super::keys::{Key, BUFFER_ACCESS, TEXTURE_ACCESS};
++-use super::md::{kept_bytes, Ops, Site, Tok};
+++use super::md::{diag, kept_bytes, Ops, Site, Tok};
++ use super::structs::Structs;
++ use super::{
++     AbiInt, AccelerationStructureKind, Access, ArgTypeInfo, BufferArg, Builtin, ControlPointField,
++-    DepthQualifier, ImageblockArg, ImageblockKind, IndirectArg, Interpolation, MeshField,
++-    MeshFieldRole, MeshOutputs, MeshTopology, ObjectArg, OutputBinding, OutputRole, ParamBinding,
++-    ParamRole, PatchInput, Predicate, Sampling, Slot, Stage, StructRef, TextureArg, UserKey,
++-    Varying,
+++    DepthQualifier, GlobalBinding, ImageblockArg, ImageblockKind, IndirectArg, Interpolation,
+++    MeshField, MeshFieldRole, MeshOutputs, MeshTopology, ObjectArg, OutputBinding, OutputRole,
+++    ParamBinding, ParamRole, PatchInput, Predicate, Sampling, Slot, Stage, StructRef, TextureArg,
+++    UserKey, Varying,
++ };
++ use crate::budget::Meter;
++ use crate::error::Error;
++ use crate::error::{AbiError, DiagName};
++-use crate::ir::{AddrSpace, MdId, Module, Type, TypeId};
+++use crate::ir::{AddrSpace, GlobalId, MdId, Module, Type, TypeId};
++ 
++ /// The decoder state shared by every node: the module, the meter, and the layout arena.
++ pub(super) struct Cx<'m, 'a> {
++@@ -248,6 +248,41 @@ impl<'m> Cx<'m, '_> {
++         })
++     }
++ 
+++    /// Decode the node of `global`'s program-scope binding: a parameter node whose index is -1 (it
+++    /// binds no parameter), with no predicate and no `air.arg_unused`. A buffer node that states no
+++    /// address space takes that of the pointer the global holds.
+++    pub(super) fn global_binding(
+++        &mut self,
+++        id: MdId,
+++        global: GlobalId,
+++    ) -> Result<GlobalBinding, Error> {
+++        let m = self.m;
+++        let name = m
+++            .global(global)
+++            .and_then(|g| m.symbols().get(g.name))
+++            .unwrap_or_default();
+++        let node = self.node(id, Context::Input, &diag(name))?;
+++        if node.index != Some(u32::MAX) || node.predicate.is_some() || node.attrs.unused {
+++            return Err(node
+++                .site
+++                .err(AbiError::BadValue, Some("air.global_binding")));
+++        }
+++        let pointer = m
+++            .global(global)
+++            .and_then(|g| match m.types().get(g.value_ty) {
+++                Some(Type::Ptr { space }) => Some(*space),
+++                _ => None,
+++            });
+++        let layouts = node.layouts(|id, site| Structs::get(self, id, site))?;
+++        let role = self.role(&node, layouts, Context::Input, pointer)?;
+++        Ok(GlobalBinding {
+++            global,
+++            role,
+++            ty: node.attrs.ty(),
+++            name: node.attrs.name.clone(),
+++        })
+++    }
+++
++     /// Decode one output node of an entry of `stage`, the returned value's field `field`.
++     pub(super) fn output(
++         &mut self,
++diff --git a/crates/metal2vulkan-air/src/abi/mod.rs b/crates/metal2vulkan-air/src/abi/mod.rs
++index 3eec9be6e..ec909b8d5 100644
++--- a/crates/metal2vulkan-air/src/abi/mod.rs
+++++ b/crates/metal2vulkan-air/src/abi/mod.rs
++@@ -98,6 +98,8 @@ pub struct AirAbi {
++     pub function_constants: Vec<FunctionConstantDecl>,
++     /// `!air.sampler_states`: constexpr samplers.
++     pub static_samplers: Vec<StaticSampler>,
+++    /// `!air.global_bindings`: the program-scope bindings, in list order.
+++    pub global_bindings: Vec<GlobalBinding>,
++     /// `!air.visible_function_references`.
++     pub visible_function_refs: Vec<VisibleFunctionRef>,
++     /// `!air.visible`: the functions this module exports to the Metal linker, in list order.
++@@ -1112,6 +1114,22 @@ pub struct StaticSampler {
++     pub state: SamplerState,
++ }
++ 
+++/// A program-scope binding of MSL 3.2 (`constant T * constant p [[buffer(n)]];` at program scope),
+++/// one entry of `!air.global_bindings`: a constant-space global, externally initialized and
+++/// `undef`, whose value the executing stage's argument table holds at the slot its node states.
+++/// The node is a parameter node whose index is -1, decoded as a parameter's.
+++#[derive(Clone, Debug, PartialEq, Eq)]
+++pub struct GlobalBinding {
+++    /// The global each read of the binding loads.
+++    pub global: GlobalId,
+++    /// What the node binds: its role key and role attributes.
+++    pub role: ParamRole,
+++    /// `air.arg_type_size`, `air.arg_type_align_size`, and `air.arg_type_name`, as stated.
+++    pub ty: ArgTypeInfo,
+++    /// `air.arg_name`, for diagnostics.
+++    pub name: Option<DiagName>,
+++}
+++
++ /// What an `air.visible_function_reference` names.
++ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++ pub enum VisibleTarget {
++diff --git a/crates/metal2vulkan-air/src/abi/module.rs b/crates/metal2vulkan-air/src/abi/module.rs
++index 2ee42b366..0bf6b7146 100644
++--- a/crates/metal2vulkan-air/src/abi/module.rs
+++++ b/crates/metal2vulkan-air/src/abi/module.rs
++@@ -5,14 +5,14 @@ use super::md::{abi_error, diag, kept_bytes, kept_diag, node_ops, tok, Ops, Site
++ use super::sampler::decode_global;
++ use super::structs::Structs;
++ use super::{
++-    AirAbi, CompileOptions, EntryPoint, FunctionConstantDecl, LanguageVersion, LinkageSignature,
++-    LinkageSignatureKind, ModuleLimits, PatchInfo, PatchKind, Stage, StaticSampler, Version,
++-    VisibleFunctionRef, VisibleSymbol, VisibleTarget,
+++    AirAbi, CompileOptions, EntryPoint, FunctionConstantDecl, GlobalBinding, LanguageVersion,
+++    LinkageSignature, LinkageSignatureKind, ModuleLimits, PatchInfo, PatchKind, Stage,
+++    StaticSampler, Version, VisibleFunctionRef, VisibleSymbol, VisibleTarget,
++ };
++ use crate::budget::Meter;
++ use crate::error::Error;
++-use crate::error::{AbiError, DiagName, Feature, InputError, InputErrorKind, Location};
++-use crate::ir::{MdId, Module, Type, TypeId};
+++use crate::error::{AbiError, DiagName, Location};
+++use crate::ir::{AddrSpace, Const, MdId, Module, Type, TypeId};
++ 
++ /// The closed set of named metadata lists.
++ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++@@ -27,6 +27,7 @@ enum Named {
++     Mesh,
++     FunctionConstants,
++     SamplerStates,
+++    GlobalBindings,
++     VisibleFunctionReferences,
++     Visible,
++     CoreImage,
++@@ -47,6 +48,7 @@ const NAMED: &[(&str, Named)] = &[
++     ("air.mesh", Named::Mesh),
++     ("air.function_constants", Named::FunctionConstants),
++     ("air.sampler_states", Named::SamplerStates),
+++    ("air.global_bindings", Named::GlobalBindings),
++     (
++         "air.visible_function_references",
++         Named::VisibleFunctionReferences,
++@@ -59,10 +61,6 @@ const NAMED: &[(&str, Named)] = &[
++     ("llvm.ident", Named::Ident),
++ ];
++ 
++-/// Apple's named list of a module's program-scope buffer bindings (MSL 3.2): each entry
++-/// `!{!"air.global_binding", <global>, <binding>}` binds a buffer to a program-scope pointer.
++-const GLOBAL_BINDINGS: &str = "air.global_bindings";
++-
++ /// Decode every named list of `m`. Entries are decoded kernel, vertex, fragment, object, mesh,
++ /// each in list order.
++ pub(super) fn decode(m: &Module, meter: &mut Meter) -> Result<AirAbi, Error> {
++@@ -70,14 +68,6 @@ pub(super) fn decode(m: &Module, meter: &mut Meter) -> Result<AirAbi, Error> {
++     for named in m.named_md() {
++         meter.tick(1)?;
++         let name = m.symbols().get(named.name).unwrap_or_default();
++-        // MSL 3.2's program-scope buffer bindings: valid AIR, not implemented yet, so refused as
++-        // unsupported rather than as a key outside the input's contract.
++-        if name == GLOBAL_BINDINGS.as_bytes() {
++-            return Err(Error::from(InputError::new(
++-                InputErrorKind::Unsupported(Feature::ProgramScopeBinding),
++-                Location::metadata(Some(diag(name)), None, None),
++-            )));
++-        }
++         let kind = NAMED
++             .iter()
++             .find(|(s, _)| s.as_bytes() == name)
++@@ -99,6 +89,7 @@ pub(super) fn decode(m: &Module, meter: &mut Meter) -> Result<AirAbi, Error> {
++         entries: Vec::new(),
++         function_constants: Vec::new(),
++         static_samplers: Vec::new(),
+++        global_bindings: Vec::new(),
++         visible_function_refs: Vec::new(),
++         visible_functions: Vec::new(),
++         core_image_kernels: Vec::new(),
++@@ -173,6 +164,14 @@ pub(super) fn decode(m: &Module, meter: &mut Meter) -> Result<AirAbi, Error> {
++                     abi.static_samplers.push(StaticSampler { global, state });
++                 }
++             }
+++            Named::GlobalBindings => {
+++                cx.meter.reserve(&mut abi.global_bindings, ops.len())?;
+++                for &id in ops {
+++                    cx.meter.tick(1)?;
+++                    abi.global_bindings
+++                        .push(global_binding(&mut cx, id, &site)?);
+++                }
+++            }
++             Named::VisibleFunctionReferences => {
++                 cx.meter
++                     .reserve(&mut abi.visible_function_refs, ops.len())?;
++@@ -404,6 +403,34 @@ fn function_constant(
++     })
++ }
++ 
+++/// `!{!"air.global_binding", ptr @g, !<parameter node>}`: a program-scope binding. The global is
+++/// one Apple's compiler writes for it: a constant of the constant space, externally initialized and
+++/// `undef`. The node is decoded as a parameter's ([`Cx::global_binding`]).
+++fn global_binding(cx: &mut Cx<'_, '_>, id: MdId, site: &Site) -> Result<GlobalBinding, Error> {
+++    let m = cx.m;
+++    let key = Some("air.global_binding");
+++    let mut n = Ops::node(m, id, site.clone())?;
+++    let tag = n.string(key)?;
+++    if tag != b"air.global_binding" {
+++        return Err(site.err(AbiError::UnknownKey, key));
+++    }
+++    let global = n.global(key)?;
+++    let node = n.child(key)?;
+++    n.finish()?;
+++    let bound = m.global(global).is_some_and(|g| {
+++        g.space == AddrSpace::Constant
+++            && g.constant
+++            && g.externally_initialized
+++            && g.init
+++                .and_then(|c| m.consts().get(c))
+++                .is_some_and(|c| c.value == Const::Undef)
+++    });
+++    if !bound {
+++        return Err(site.err(AbiError::BadValue, key));
+++    }
+++    cx.global_binding(node, global)
+++}
+++
++ /// An entry node: `!{ptr @fn, !outputs, !inputs, <stage attribute>...}`.
++ fn entry(cx: &mut Cx<'_, '_>, stage: Named, id: MdId) -> Result<EntryPoint, Error> {
++     cx.meter.tick(1)?;
++diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
++index 969ddb8d3..64dc22a04 100644
++--- a/crates/metal2vulkan-air/src/abi/tests.rs
+++++ b/crates/metal2vulkan-air/src/abi/tests.rs
++@@ -1765,6 +1765,7 @@ fn pointee_size_and_layout_checks() {
++         entries: vec![],
++         function_constants: vec![],
++         static_samplers: vec![],
+++        global_bindings: vec![],
++         visible_function_refs: vec![],
++         visible_functions: vec![],
++         core_image_kernels: vec![],
++diff --git a/crates/metal2vulkan-air/src/canon/devirt_tests.rs b/crates/metal2vulkan-air/src/canon/devirt_tests.rs
++index f3da82a4c..e2e4a319e 100644
++--- a/crates/metal2vulkan-air/src/canon/devirt_tests.rs
+++++ b/crates/metal2vulkan-air/src/canon/devirt_tests.rs
++@@ -29,6 +29,7 @@ fn abi() -> AirAbi {
++         entries: Vec::new(),
++         function_constants: Vec::new(),
++         static_samplers: Vec::new(),
+++        global_bindings: Vec::new(),
++         visible_function_refs: Vec::new(),
++         visible_functions: Vec::new(),
++         core_image_kernels: Vec::new(),
++diff --git a/crates/metal2vulkan-air/src/canon/dynamic_tests.rs b/crates/metal2vulkan-air/src/canon/dynamic_tests.rs
++index 700ba503b..0a368df16 100644
++--- a/crates/metal2vulkan-air/src/canon/dynamic_tests.rs
+++++ b/crates/metal2vulkan-air/src/canon/dynamic_tests.rs
++@@ -31,6 +31,7 @@ fn abi() -> AirAbi {
++         entries: Vec::new(),
++         function_constants: Vec::new(),
++         static_samplers: Vec::new(),
+++        global_bindings: Vec::new(),
++         visible_function_refs: Vec::new(),
++         visible_functions: Vec::new(),
++         core_image_kernels: Vec::new(),
++@@ -544,7 +545,7 @@ fn an_imported_variable_is_one_object() {
++ /// What the search cannot answer is refused, each only at a surviving use: a library whose
++ /// module does not decode before the one exporting it, a hidden definition (whose export Metal's
++ /// answer is not measured for), a definition of another kind or type, or a library linking does
++-/// not import from (function constants).
+++/// not import from (function constants, program-scope bindings).
++ #[test]
++ fn what_the_search_cannot_answer_is_refused() {
++     let refused = |libraries: Vec<DynamicModule>| {
++@@ -601,6 +602,31 @@ fn what_the_search_cannot_answer_is_refused() {
++         }];
++     }
++     linking(refused(vec![constants]), "air.function_constants");
+++    // A library whose module carries program-scope bindings: what they read is the calling
+++    // stage's argument table, which the import does not reach.
+++    let mut bound = library("libA", &[def("f", 3)], &[]);
+++    if let Ok(code) = bound.code.as_mut() {
+++        code.abi.global_bindings = vec![crate::abi::GlobalBinding {
+++            global: GlobalId::new(0),
+++            role: ParamRole::Sampler {
+++                location: Slot {
+++                    index: AbiInt::Const(0),
+++                    count: AbiInt::Const(1),
+++                },
+++            },
+++            ty: ArgTypeInfo::default(),
+++            name: None,
+++        }];
+++    }
+++    match refused(vec![bound]) {
+++        Error::Unsupported(u) => {
+++            assert_eq!(u.feature, Feature::ProgramScopeLinked, "{u}");
+++            let at =
+++                Location::metadata(Some(DiagName::new("f")), None, Some("air.global_bindings"));
+++            assert_eq!(u.location, Some(at), "{u}");
+++        }
+++        other => panic!("{other}"),
+++    }
++ }
++ 
++ /// A declaration no flat table names is no import: a call to it is still `Linking`, whatever
++diff --git a/crates/metal2vulkan-air/src/canon/global_binding.rs b/crates/metal2vulkan-air/src/canon/global_binding.rs
++new file mode 100644
++index 000000000..89c918675
++--- /dev/null
+++++ b/crates/metal2vulkan-air/src/canon/global_binding.rs
++@@ -0,0 +1,230 @@
+++//! Program-scope bindings as parameters.
+++//!
+++//! MSL 3.2 lets a program bind a resource at program scope (`constant T * constant p
+++//! [[buffer(n)]];`, `texture2d<half> constant t [[texture(n)]];`), which every function may read.
+++//! Apple's compiler makes it a constant-space global, externally initialized and `undef`, makes
+++//! each read of it a load of the handle it holds, and lists it in `!air.global_bindings`
+++//! ([`GlobalBinding`]). Metal fills it from the executing stage's own argument table at the index
+++//! its node states. So `expand` makes each load of a bound buffer's, texture's or sampler's handle
+++//! a read of a parameter of the entry: its own parameter of the binding's role and type where it
+++//! takes one, else one `expand` adds, shared by the bindings of one role and type. Lowering then
+++//! binds an added parameter where a `[[buffer(n)]]`, `[[texture(n)]]` or `[[sampler(n)]]`
+++//! parameter binds.
+++//!
+++//! Two shapes stay refused, each where it is found: an added parameter whose slot another
+++//! parameter of the entry binds ([`shared_slot`]), and, through what pruning keeps, any read of a
+++//! binding that did not become a parameter ([`left`]): an array's, threadgroup memory's or a table
+++//! object's, or a read other than a load of the handle.
+++
+++use crate::abi::{AbiInt, EntryPoint, GlobalBinding, ParamBinding, ParamRole, Slot};
+++use crate::budget::Meter;
+++use crate::error::{DiagName, Error, Feature, Location, Unsupported};
+++use crate::ir::{AddrSpace, ArgIdx, Body, Const, GlobalId, InstKind, ModuleParts, TypeId, Value};
+++
+++use super::rewrite::{append_params, apply, scoped, BodyEdit};
+++
+++/// The space of the handle a load of binding `b`'s global reads, where `expand` makes such a load
+++/// a parameter: `b` binds one buffer of the device or constant space, one texture (whose handle is
+++/// a device pointer) or one sampler (a constant pointer) at a stated slot.
+++fn handle_space(b: &GlobalBinding) -> Option<AddrSpace> {
+++    let (location, space) = slot(&b.role)?;
+++    let one = Slot {
+++        index: location.index,
+++        count: AbiInt::Const(1),
+++    };
+++    (matches!(location.index, AbiInt::Const(_)) && location == one).then_some(space)
+++}
+++
+++/// The slot a buffer, texture or sampler of role `r` binds, and the space of its handle.
+++fn slot(r: &ParamRole) -> Option<(Slot, AddrSpace)> {
+++    match r {
+++        ParamRole::Buffer(a) if matches!(a.space, AddrSpace::Device | AddrSpace::Constant) => {
+++            Some((a.location, a.space))
+++        }
+++        ParamRole::Texture(a) => Some((a.location, AddrSpace::Device)),
+++        ParamRole::Sampler { location } => Some((*location, AddrSpace::Constant)),
+++        _ => None,
+++    }
+++}
+++
+++/// The argument table (0 buffers, 1 textures, 2 samplers) parameter `p` binds in, and the slots
+++/// there from first to past the last, where both are resolved.
+++fn slots(p: &ParamBinding) -> Option<(u8, u64, u64)> {
+++    let (table, location) = match &p.role {
+++        ParamRole::Buffer(a) | ParamRole::ArgumentBuffer(a) => (0, a.location),
+++        ParamRole::FunctionTable(a)
+++        | ParamRole::IntersectionTable(a)
+++        | ParamRole::CommandBuffer(a) => (0, a.location),
+++        ParamRole::Texture(a) => (1, a.location),
+++        ParamRole::Sampler { location } => (2, *location),
+++        _ => return None,
+++    };
+++    match (location.index, location.count) {
+++        (AbiInt::Const(i), AbiInt::Const(n)) => {
+++            Some((table, u64::from(i), u64::from(i) + u64::from(n)))
+++        }
+++        _ => None,
+++    }
+++}
+++
+++/// Whether the resolved slots of parameters `a` and `b` overlap in one argument table.
+++fn overlap(a: &ParamBinding, b: &ParamBinding) -> bool {
+++    let (Some((t, i, n)), Some((u, j, k))) = (slots(a), slots(b)) else {
+++        return false;
+++    };
+++    t == u && i < k && j < n
+++}
+++
+++/// The binding of `bindings` whose global the load `kind` of a value of type `ty` reads, when
+++/// `expand` makes the load a parameter.
+++fn bound<'b>(
+++    parts: &ModuleParts,
+++    bindings: &'b [GlobalBinding],
+++    kind: &InstKind,
+++    ty: TypeId,
+++) -> Option<&'b GlobalBinding> {
+++    let InstKind::Load {
+++        ptr: Value::Const(c),
+++        volatile: false,
+++        atomic: None,
+++        ..
+++    } = kind
+++    else {
+++        return None;
+++    };
+++    let Some(Const::GlobalAddr(g)) = parts.consts.get(*c).map(|k| &k.value) else {
+++        return None;
+++    };
+++    let b = bindings.iter().find(|b| b.global == *g)?;
+++    (parts.types.ptr_space(ty) == Some(handle_space(b)?)).then_some(b)
+++}
+++
+++/// Make each load of a bound buffer's pointer in the entry `ep`'s `body` a read of a parameter
+++/// (see the module), returning the new body and the parameters added for them (none, and `body`
+++/// unchanged, when it loads none).
+++pub(super) fn expand(
+++    body: Body,
+++    parts: &mut ModuleParts,
+++    ep: &EntryPoint,
+++    bindings: &[GlobalBinding],
+++    m: &mut Meter,
+++) -> Result<(Body, Vec<ParamBinding>), Error> {
+++    // The parameters to add, in the order the body first loads them: one per role and type.
+++    let mut added: Vec<(&GlobalBinding, TypeId)> = Vec::new();
+++    let mut loads = false;
+++    for (_, inst) in body.insts.iter() {
+++        m.tick(1)?;
+++        let Some(b) = bound(parts, bindings, &inst.kind, inst.ty) else {
+++            continue;
+++        };
+++        loads = true;
+++        if own(ep, b).is_none() && !added.iter().any(|(a, _)| alike(a, b)) {
+++            m.reserve(&mut added, 1)?;
+++            added.push((b, inst.ty));
+++        }
+++    }
+++    if !loads {
+++        return Ok((body, Vec::new()));
+++    }
+++    let first = if added.is_empty() {
+++        0
+++    } else {
+++        let tys: Vec<TypeId> = added.iter().map(|&(_, ty)| ty).collect();
+++        append_params(parts, ep.func, &tys, m)?
+++    };
+++    let param = |b: &GlobalBinding| -> Option<u32> {
+++        own(ep, b).or_else(|| {
+++            let at = added.iter().position(|(a, _)| alike(a, b))?;
+++            first.checked_add(u32::try_from(at).ok()?)
+++        })
+++    };
+++    let out = scoped(m, |m, held| {
+++        let mut edit = BodyEdit::keep_all(&body, m, held)?;
+++        for (i, inst) in body.insts.iter() {
+++            m.tick(1)?;
+++            if let Some(p) = bound(parts, bindings, &inst.kind, inst.ty).and_then(param) {
+++                edit.replace(i, Value::Arg(ArgIdx::new(p)));
+++            }
+++        }
+++        apply(&body, &edit, &|c| c, m)
+++    })?;
+++    body.release(m);
+++    let params = added
+++        .iter()
+++        .zip(first..)
+++        .map(|(&(b, _), param)| ParamBinding {
+++            param,
+++            role: b.role.clone(),
+++            unused: false,
+++            predicate: None,
+++            ty: b.ty.clone(),
+++            name: b.name.clone(),
+++        })
+++        .collect();
+++    Ok((out, params))
+++}
+++
+++/// Whether bindings `a` and `b` bind one argument: one role and one type.
+++fn alike(a: &GlobalBinding, b: &GlobalBinding) -> bool {
+++    a.role == b.role && a.ty == b.ty
+++}
+++
+++/// The parameter of `ep` that binding `b`'s reads read: one of its role and type that no predicate
+++/// gates and that the entry uses.
+++fn own(ep: &EntryPoint, b: &GlobalBinding) -> Option<u32> {
+++    ep.params
+++        .iter()
+++        .find(|p| p.role == b.role && p.ty == b.ty && p.predicate.is_none() && !p.unused)
+++        .map(|p| p.param)
+++}
+++
+++/// Refuse the first of the `added` parameters whose buffer slot a present parameter of the entry
+++/// `params`, or an earlier added one, also binds: Metal reads the one buffer bound there through
+++/// both, which two parameters do not model.
+++pub(super) fn shared_slot(
+++    name: &DiagName,
+++    params: &[ParamBinding],
+++    added: &[ParamBinding],
+++) -> Result<(), Error> {
+++    for (i, p) in added.iter().enumerate() {
+++        let mut earlier = params.iter().chain(added.get(..i).unwrap_or_default());
+++        if earlier.any(|q| overlap(p, q)) {
+++            return Err(refused(
+++                Feature::ProgramScopeSharedSlot,
+++                name,
+++                p.name.clone(),
+++            ));
+++        }
+++    }
+++    Ok(())
+++}
+++
+++/// Refuse the first of the `bindings` whose global `kept` (what pruning keeps of the entry's
+++/// globals) still holds: a read of it did not become a parameter.
+++pub(super) fn left(
+++    name: &DiagName,
+++    bindings: &[GlobalBinding],
+++    kept: impl Fn(GlobalId) -> bool,
+++) -> Result<(), Error> {
+++    let Some(b) = bindings.iter().find(|b| kept(b.global)) else {
+++        return Ok(());
+++    };
+++    let feature = match handle_space(b) {
+++        Some(_) => Feature::ProgramScopeRead,
+++        None => Feature::ProgramScopeResource,
+++    };
+++    Err(refused(feature, name, b.name.clone()))
+++}
+++
+++/// `feature`, refused in entry `name` at the binding named `binding`.
+++fn refused(feature: Feature, name: &DiagName, binding: Option<DiagName>) -> Error {
+++    let refusal = Unsupported::not_implemented(feature).at(Location::metadata(
+++        Some(name.clone()),
+++        None,
+++        Some("air.global_bindings"),
+++    ));
+++    match binding {
+++        Some(b) => refusal.naming(b).into(),
+++        None => refusal.into(),
+++    }
+++}
++diff --git a/crates/metal2vulkan-air/src/canon/link.rs b/crates/metal2vulkan-air/src/canon/link.rs
++index 9c0c08f26..a85ad366c 100644
++--- a/crates/metal2vulkan-air/src/canon/link.rs
+++++ b/crates/metal2vulkan-air/src/canon/link.rs
++@@ -252,6 +252,19 @@ pub(super) fn not_implemented(name: &[u8], key: &'static str) -> Error {
++         .into()
++ }
++ 
+++/// The linked function `name`, whose module carries program-scope bindings: what they read is the
+++/// calling stage's argument table, which the import does not reach.
+++fn bound(name: &[u8]) -> Error {
+++    Unsupported::not_implemented(Feature::ProgramScopeLinked)
+++        .naming(diag(name))
+++        .at(Location::metadata(
+++            Some(diag(name)),
+++            None,
+++            Some("air.global_bindings"),
+++        ))
+++        .into()
+++}
+++
++ /// The name of the global listing a module's dynamic-library imports: AIR linker ABI.
++ const FLAT_TABLE: &[u8] = b"air.dyld_flat_table";
++ 
++@@ -790,6 +803,9 @@ fn plan(
++     if !l.abi.function_constants.is_empty() {
++         return Ok(Err(not_implemented(name, "air.function_constants")));
++     }
+++    if !l.abi.global_bindings.is_empty() {
+++        return Ok(Err(bound(name)));
+++    }
++     let constants = match &f.constants {
++         Ok(c) => c,
++         Err(e) => return Ok(Err(e.clone())),
++@@ -1526,6 +1542,7 @@ impl<'a> Libraries<'a> {
++             return Ok(match (visibility, exports.blocked) {
++                 (Visibility::Hidden, _) => Found::Refused(not_implemented(name, "visibility")),
++                 (_, Some(key)) => Found::Refused(not_implemented(name, key)),
+++                _ if !code.abi.global_bindings.is_empty() => Found::Refused(bound(name)),
++                 _ => Found::At(i, item),
++             });
++         }
++diff --git a/crates/metal2vulkan-air/src/canon/link_tests.rs b/crates/metal2vulkan-air/src/canon/link_tests.rs
++index f66943582..a654e54a6 100644
++--- a/crates/metal2vulkan-air/src/canon/link_tests.rs
+++++ b/crates/metal2vulkan-air/src/canon/link_tests.rs
++@@ -32,6 +32,7 @@ fn abi() -> AirAbi {
++         entries: Vec::new(),
++         function_constants: Vec::new(),
++         static_samplers: Vec::new(),
+++        global_bindings: Vec::new(),
++         visible_function_refs: Vec::new(),
++         visible_functions: Vec::new(),
++         core_image_kernels: Vec::new(),
++diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
++index de7b8e608..8c82fb18c 100644
++--- a/crates/metal2vulkan-air/src/canon/mod.rs
+++++ b/crates/metal2vulkan-air/src/canon/mod.rs
++@@ -46,7 +46,9 @@
++ //!    decoder of Metal's parameter data (`rate_map_data`) in plain AIR: word loads through the
++ //!    call's map pointer and Apple's arithmetic. **AIR 2.7 simdgroup-matrix block loads and
++ //!    stores** take their AIR 2.8 form, their extent, stride and origin built from the elements per
++-//!    row, the origin and the constant transpose flag (`legacy_matrix`). **Global built-in
+++//!    row, the origin and the constant transpose flag (`legacy_matrix`). **Program-scope bindings**: each load of the handle a bound
+++//!    buffer's, texture's or sampler's global holds becomes a read of the entry's parameter of that
+++//!    resource, its own or one appended (`global_binding`). **Global built-in
++ //!    variables**: each `air.get_*` read of a program-scope built-in becomes a read of a built-in
++ //!    parameter appended to the entry (`global_builtin`).
++ //! 10. **ABI resolution and pruning**: predicate-gated parameters and outputs that are off
++@@ -73,6 +75,7 @@ mod erase;
++ mod fc;
++ mod fold;
++ pub mod function_table;
+++mod global_binding;
++ mod global_builtin;
++ mod inline;
++ mod interface;
++@@ -612,6 +615,9 @@ pub fn specialize_dynamic(
++     } else {
++         body
++     };
+++    // Program-scope bindings: each load of a bound buffer's, texture's or sampler's handle becomes
+++    // a read of the entry's own parameter of that resource, or of one added to it.
+++    let (body, bound) = global_binding::expand(body, &mut parts, ep, &abi.global_bindings, m)?;
++     // Global built-in variables: each read becomes a read of a built-in parameter added to the
++     // entry, but one Metal refuses in the entry's stage.
++     let (body, global_builtins) = global_builtin::expand(body, &mut parts, func, &ep.stage, m)?;
++@@ -637,6 +643,10 @@ pub fn specialize_dynamic(
++     if let Some(lanes) = lanes {
++         ep.params.extend(lanes.bindings());
++     }
+++    // The parameters the program-scope bindings' reads became, each at a slot no other parameter
+++    // binds.
+++    global_binding::shared_slot(&ep.name, &ep.params, &bound)?;
+++    ep.params.extend(bound);
++     // The built-in parameters the global built-ins' reads became.
++     ep.params.extend(global_builtins);
++     // A table whose every use devirtualization rewrote is read as a buffer of words.
++@@ -665,6 +675,11 @@ pub fn specialize_dynamic(
++     // What nothing observes goes before pruning, so nothing it alone reaches is kept.
++     interface::unobserved_code(&mut parts, func, &ep, m)?;
++     let pruned = prune::prune(parts, func, m)?;
+++    // A program-scope binding whose global the entry still reaches was read other than as a
+++    // parameter.
+++    global_binding::left(&ep.name, &abi.global_bindings, |g| {
+++        pruned.gmap.get(g.index()).copied().flatten().is_some()
+++    })?;
++     ep.func = pruned.func;
++     remap_control_points(&mut ep, &pruned.fmap);
++     // The module's constexpr samplers and those of the linked functions it imported.
++diff --git a/crates/metal2vulkan-air/src/canon/tests.rs b/crates/metal2vulkan-air/src/canon/tests.rs
++index 93edc0a44..10c8db759 100644
++--- a/crates/metal2vulkan-air/src/canon/tests.rs
+++++ b/crates/metal2vulkan-air/src/canon/tests.rs
++@@ -38,6 +38,7 @@ fn abi(entries: Vec<EntryPoint>, fcs: Vec<FunctionConstantDecl>) -> AirAbi {
++         entries,
++         function_constants: fcs,
++         static_samplers: Vec::new(),
+++        global_bindings: Vec::new(),
++         visible_function_refs: Vec::new(),
++         visible_functions: Vec::new(),
++         core_image_kernels: Vec::new(),
++diff --git a/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs b/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs
++new file mode 100644
++index 000000000..2717b3eea
++--- /dev/null
+++++ b/crates/metal2vulkan-air/src/canon/tests/global_bindings.rs
++@@ -0,0 +1,213 @@
+++//! Program-scope buffer bindings become buffer parameters: each load of the pointer a bound
+++//! buffer's global holds is a read of the entry's own parameter of that buffer, or of one
+++//! appended to it, one per role and type; what stays a read of a bound global is refused.
+++
+++use super::*;
+++use crate::abi::GlobalBinding;
+++use crate::error::Feature;
+++use crate::ir::{Type, TypeId};
+++
+++/// A global as Apple's compiler writes one for a program-scope binding: a constant of the constant
+++/// space holding a pointer, externally initialized and `undef`.
+++fn bound_global(m: &mut ModuleBuilder, name: &str) -> GlobalId {
+++    let ptr = m.ptr(AddrSpace::Constant);
+++    let undef = m.constant(ptr, Const::Undef);
+++    let name = m.sym(name);
+++    m.global(Global {
+++        name,
+++        value_ty: ptr,
+++        space: AddrSpace::Constant,
+++        constant: true,
+++        init: Some(undef),
+++        externally_initialized: true,
+++        visibility: Default::default(),
+++        unnamed_addr: Default::default(),
+++        linkage: Linkage::Internal,
+++        align: None,
+++        section: None,
+++    })
+++}
+++
+++/// A binding of `global` with `role`, named `name`.
+++fn binding(global: GlobalId, role: ParamRole, name: &str) -> GlobalBinding {
+++    GlobalBinding {
+++        global,
+++        role,
+++        ty: ArgTypeInfo::default(),
+++        name: Some(DiagName::new(name)),
+++    }
+++}
+++
+++/// [`buffer`]'s role at `index` in `space` with `access`.
+++fn buffer_role(index: u32, space: AddrSpace, access: Access) -> ParamRole {
+++    match buffer(0, index).role {
+++        ParamRole::Buffer(arg) => ParamRole::Buffer(BufferArg {
+++            space,
+++            access,
+++            ..arg
+++        }),
+++        _ => unreachable!(),
+++    }
+++}
+++
+++/// `kernel k(device i32* out [[buffer(0)]])` reading three bound globals: `c`, a `constant i32 *`,
+++/// `d` and `o`, `device i32 *`s. It stores `*c + c[1]` (`c` loaded twice) to `*d`, `*c` to `*o`
+++/// and `c[1]` to `out`, then what `extra` adds over the globals' addresses; `roles` binds the
+++/// globals.
+++fn entry_with(
+++    extra: impl FnOnce(&mut FunctionBuilder<'_>, [Value; 3]),
+++    roles: impl FnOnce([GlobalId; 3]) -> Vec<GlobalBinding>,
+++) -> Result<Entry, Error> {
+++    let mut m = ModuleBuilder::new();
+++    let globals = [
+++        bound_global(&mut m, "c"),
+++        bound_global(&mut m, "d"),
+++        bound_global(&mut m, "o"),
+++    ];
+++    let void = m.void();
+++    let i32t = m.int(32);
+++    let dev = m.ptr(AddrSpace::Device);
+++    let cst = m.ptr(AddrSpace::Constant);
+++    let fty = m.fn_ty(void, &[dev]);
+++    let addrs = globals.map(|g| m.global_addr(g));
+++    let one = {
+++        let i64t = m.int(64);
+++        m.const_int(i64t, 1)
+++    };
+++    let mut f = m.define("k", fty);
+++    let c = load(&mut f, cst, addrs[0]);
+++    let x = load(&mut f, i32t, c);
+++    let c2 = load(&mut f, cst, addrs[0]);
+++    let at = f.push(
+++        cst,
+++        InstKind::Gep {
+++            src_ty: i32t,
+++            base: c2,
+++            indices: vec![one].into(),
+++            inbounds: true,
+++        },
+++    );
+++    let y = load(&mut f, i32t, at);
+++    let sum = f.bin(BinOp::Add, x, y);
+++    let d = load(&mut f, dev, addrs[1]);
+++    store(&mut f, sum, d);
+++    let o = load(&mut f, dev, addrs[2]);
+++    store(&mut f, x, o);
+++    store(&mut f, y, arg(0));
+++    extra(&mut f, addrs);
+++    f.ret(None);
+++    let k = f.finish();
+++    let module = m.finish().unwrap();
+++    let mut abi = abi(vec![kernel(k, vec![buffer(0, 0)])], Vec::new());
+++    abi.global_bindings = roles(globals);
+++    specialize(module, &abi, &request(&[]), &mut meter())
+++}
+++
+++/// The three bindings [`entry_with`] describes.
+++fn standard([c, d, o]: [GlobalId; 3]) -> Vec<GlobalBinding> {
+++    vec![
+++        binding(c, buffer_role(1, AddrSpace::Constant, Access::Read), "c"),
+++        binding(d, buffer_role(3, AddrSpace::Device, Access::ReadWrite), "d"),
+++        binding(o, buffer(0, 0).role, "o"),
+++    ]
+++}
+++
+++fn refusal(e: Result<Entry, Error>) -> Feature {
+++    match e {
+++        Err(Error::Unsupported(u)) => u.feature,
+++        other => panic!("not a refusal: {other:?}"),
+++    }
+++}
+++
+++/// `c`'s two loads read one appended `constant` parameter at `buffer(1)`, `d`'s an appended
+++/// `device` one at `buffer(3)`, in the order the body first loads them, and `o`'s the entry's own
+++/// `buffer(0)`, which binds the same role and type; no global is left.
+++#[test]
+++fn bound_buffers_become_buffer_parameters() {
+++    let e = entry_with(|_, _| {}, standard).unwrap();
+++    let slots: Vec<_> =
+++        e.ep.params
+++            .iter()
+++            .map(|p| match &p.role {
+++                ParamRole::Buffer(b) => (p.param, b.location.index, b.space),
+++                other => panic!("{other:?}"),
+++            })
+++            .collect();
+++    assert_eq!(
+++        slots,
+++        [
+++            (0, AbiInt::Const(0), AddrSpace::Device),
+++            (1, AbiInt::Const(1), AddrSpace::Constant),
+++            (2, AbiInt::Const(3), AddrSpace::Device),
+++        ]
+++    );
+++    let f = e.module.func(e.func).unwrap();
+++    let Some(Type::Function { params, .. }) = e.module.types().get(f.ty) else {
+++        panic!("the entry's type is not a function");
+++    };
+++    assert_eq!(params.len(), 3);
+++    assert_eq!(e.module.globals().len(), 0, "{}", body_text(&e));
+++    let text = body_text(&e);
+++    assert!(text.contains("%a1"), "{text}");
+++    assert!(text.contains("%a2"), "{text}");
+++}
+++
+++/// Two bound buffers of two roles at one slot (`d` as a `device` buffer at `c`'s `buffer(1)`), and
+++/// a bound buffer at the slot of an entry parameter of another role (`o` read-only at the entry's
+++/// `buffer(0)`), are refused: Metal reads the one buffer bound there through both.
+++#[test]
+++fn a_bound_buffer_at_another_argument_s_slot_is_refused() {
+++    let two = |[c, d, o]: [GlobalId; 3]| {
+++        let mut b = standard([c, d, o]);
+++        b[1].role = buffer_role(1, AddrSpace::Device, Access::ReadWrite);
+++        b
+++    };
+++    assert_eq!(
+++        refusal(entry_with(|_, _| {}, two)),
+++        Feature::ProgramScopeSharedSlot
+++    );
+++    let param = |[c, d, o]: [GlobalId; 3]| {
+++        let mut b = standard([c, d, o]);
+++        b[2].role = buffer_role(0, AddrSpace::Device, Access::Read);
+++        b
+++    };
+++    assert_eq!(
+++        refusal(entry_with(|_, _| {}, param)),
+++        Feature::ProgramScopeSharedSlot
+++    );
+++}
+++
+++/// A read of a bound buffer's global other than a load of its pointer (here its bits as an
+++/// `i64`) is refused, as is any read of threadgroup memory bound at program scope.
+++#[test]
+++fn a_bound_global_read_otherwise_is_refused() {
+++    let bits = |f: &mut FunctionBuilder<'_>, [c, _, _]: [Value; 3]| {
+++        let i64t = f.module().int(64);
+++        let v = load(f, i64t, c);
+++        let i32t = f.module().int(32);
+++        let v = f.push(
+++            i32t,
+++            InstKind::Cast {
+++                op: CastOp::Trunc,
+++                v,
+++            },
+++        );
+++        store(f, v, arg(0));
+++    };
+++    assert_eq!(
+++        refusal(entry_with(bits, standard)),
+++        Feature::ProgramScopeRead
+++    );
+++    let threadgroup = |[c, d, o]: [GlobalId; 3]| {
+++        let mut b = standard([c, d, o]);
+++        b[1].role = match buffer_role(0, AddrSpace::Threadgroup, Access::ReadWrite) {
+++            ParamRole::Buffer(arg) => ParamRole::Threadgroup(arg),
+++            _ => unreachable!(),
+++        };
+++        b
+++    };
+++    assert_eq!(
+++        refusal(entry_with(|_, _| {}, threadgroup)),
+++        Feature::ProgramScopeResource
+++    );
+++}
++diff --git a/crates/metal2vulkan-air/src/error.rs b/crates/metal2vulkan-air/src/error.rs
++index 6df41420d..46aba69fb 100644
++--- a/crates/metal2vulkan-air/src/error.rs
+++++ b/crates/metal2vulkan-air/src/error.rs
++@@ -786,10 +786,18 @@ pub enum Feature {
++     Tensors,
++     /// An undecoded indirect-command-buffer encoding intrinsic.
++     GpuEncodedIndirectCommands,
++-    /// A program-scope buffer binding of MSL 3.2 (macOS 15 and later), `constant T* constant p
++-    /// [[buffer(n)]];` in Apple's `!air.global_bindings` list, valid AIR this version does not
++-    /// implement yet.
++-    ProgramScopeBinding,
+++    /// A resource bound at program scope (MSL 3.2's `!air.global_bindings`) that does not become a
+++    /// parameter: threadgroup memory, a table object, or an array of resources.
+++    ProgramScopeResource,
+++    /// A program-scope binding at a slot that a parameter of the entry, or another binding it
+++    /// reads, binds with another role or type.
+++    ProgramScopeSharedSlot,
+++    /// A program-scope binding in the module of a function a pipeline links (a visible function,
+++    /// or a dynamic library's).
+++    ProgramScopeLinked,
+++    /// A read of a resource bound at program scope other than a load of the pointer its global
+++    /// holds.
+++    ProgramScopeRead,
++ }
++ 
++ /// An input the request did not supply.
++diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
++index 5955b9b72..e8f447e08 100644
++--- a/crates/metal2vulkan/src/error/mod.rs
+++++ b/crates/metal2vulkan/src/error/mod.rs
++@@ -265,7 +265,10 @@ impl From<crate::air::error::Feature> for Feature {
++             Air::RayTracing => Feature::RayTracing,
++             Air::Tensors => Feature::Tensors,
++             Air::GpuEncodedIndirectCommands => Feature::GpuEncodedIndirectCommands,
++-            Air::ProgramScopeBinding => Feature::ProgramScopeBinding,
+++            Air::ProgramScopeResource => Feature::ProgramScopeResource,
+++            Air::ProgramScopeSharedSlot => Feature::ProgramScopeSharedSlot,
+++            Air::ProgramScopeLinked => Feature::ProgramScopeLinked,
+++            Air::ProgramScopeRead => Feature::ProgramScopeRead,
++         }
++     }
++ }
++@@ -1285,10 +1288,18 @@ pub enum Feature {
++     /// reaches the counter, the condition words and the gated commands by device address: on a
++     /// device without device addresses ([`Needs::AnyOf`]).
++     CommandPredication,
++-    /// A program-scope buffer binding of MSL 3.2 (macOS 15 and later), `constant T* constant p
++-    /// [[buffer(n)]];` in Apple's `!air.global_bindings` list, valid AIR this version does not
++-    /// implement yet.
++-    ProgramScopeBinding,
+++    /// A resource bound at program scope (MSL 3.2's `!air.global_bindings`) that does not become a
+++    /// parameter: threadgroup memory, a table object, or an array of resources.
+++    ProgramScopeResource,
+++    /// A program-scope binding at a slot that a parameter of the entry, or another binding it
+++    /// reads, binds with another role or type.
+++    ProgramScopeSharedSlot,
+++    /// A program-scope binding in the module of a function a pipeline links (a visible function,
+++    /// or a dynamic library's).
+++    ProgramScopeLinked,
+++    /// A read of a resource bound at program scope other than a load of the pointer its global
+++    /// holds.
+++    ProgramScopeRead,
++     /// A sequentially consistent fence (`seq_cst` `atomic_thread_fence`, an LLVM `fence seq_cst`,
++     /// or a `seq_cst` barrier ordering device memory), whose total order with the command
++     /// buffer's other such fences the translation keeps through an atomic of the command buffer's
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -21,6 +21,7 @@
+ #include <unordered_map>
+ #include <vector>
+ #include <sys/mman.h>
++#include <sys/sysctl.h>
+ #include <CommonCrypto/CommonDigest.h>
+ #include <dlfcn.h>
+ #include <execinfo.h>
+@@ -100,10 +101,45 @@
+ }
+ 
+ static std::atomic<uint64_t> gTraceObjectIDs;
++// A Metal method this file does not implement, sent all the same (iOS 27's wallpaper asks a device for currentAllocatedSize, which no class
++// here had, and the exception ended its process): it answers nil or zero, an error parameter gets the reason, and the telemetry names it.
++// Forwarding, not an added method: respondsToSelector: still says no, so a client that asks first takes its other path.
++static NSMethodSignature *metalSignature(SEL selector) {
++ static const char *const names[]={"MTLDevice","MTLDeviceSPI","MTLResource","MTLResourceSPI","MTLBuffer","MTLTexture","MTLTextureSPI","MTLTextureImplementation",
++  "MTLCommandQueue","MTLCommandQueueSPI","MTLCommandBuffer","MTLCommandBufferSPI","MTLCommandEncoder","MTLCommandEncoderSPI","MTLRenderCommandEncoder",
++  "MTLRenderCommandEncoderSPI","MTLComputeCommandEncoder","MTLComputeCommandEncoderSPI","MTLBlitCommandEncoder","MTLBlitCommandEncoderSPI",
++  "MTLRenderPipelineState","MTLRenderPipelineStateSPI","MTLComputePipelineState","MTLComputePipelineStateSPI","MTLLibrary","MTLLibrarySPI","MTLFunction",
++  "MTLFunctionSPI","MTLHeap","MTLHeapSPI","MTLSamplerState","MTLSamplerStateSPI","MTLDepthStencilState","MTLDepthStencilStateSPI","MTLEvent","MTLEventSPI",
++  "MTLSharedEvent","MTLSharedEventSPI","MTLFence","MTLFenceSPI","MTLBinaryArchive","MTLBinaryArchiveSPI"};
++ for(const char *name:names) {
++  Protocol *protocol=objc_getProtocol(name);if(!protocol)continue;
++  objc_method_description method=protocol_getMethodDescription(protocol,selector,YES,YES);
++  if(!method.types)method=protocol_getMethodDescription(protocol,selector,NO,YES);
++  if(method.types)@try {return [NSMethodSignature signatureWithObjCTypes:method.types];} @catch(NSException *) {return nil;}
++ }
++ return nil;
++}
++static void answerNothing(id object,NSInvocation *call) {
++ NSString *what=[NSString stringWithFormat:@"unsupported %s %s",class_getName(object_getClass(object)),sel_getName(call.selector)];
++ static NSMutableSet *said;static std::mutex lock;
++ {std::lock_guard<std::mutex> guard(lock);if(!said)said=[NSMutableSet set];if(![said containsObject:what]){[said addObject:what];NBLOG(@"native-metal: %@",what);}}
++ NSMethodSignature *signature=call.methodSignature;
++ if(const NSUInteger size=signature.methodReturnLength){std::vector<uint8_t> zero(size);[call setReturnValue:zero.data()];}
++ const NSUInteger last=signature.numberOfArguments-1;
++ if(last>=2 && !strcmp([signature getArgumentTypeAtIndex:last],"^@")) {
++  void *slot=nullptr;[call getArgument:&slot atIndex:last];
++  if(slot)*(__autoreleasing NSError **)slot=nbError(what);
++ }
++}
++#define NB_FORWARDING \
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {return [super methodSignatureForSelector:selector]?:metalSignature(selector);} \
++- (void)forwardInvocation:(NSInvocation *)call {answerNothing(self,call);}
++
+ @interface NBObject : NSObject {uint64_t _traceObjectID;}
+ @property(atomic,copy) NSString *label;
+ @end
+ @implementation NBObject
++NB_FORWARDING
+ - (id<MTLDevice>)device {return gDeviceObject;}
+ // Metal's trace identity: Apple's queues, command buffers, encoders and heaps answer globalTraceObjectID, and the UI frameworks read it
+ // for signposts (SpringBoard sb4-v2 aborted on -[NBComputeEncoder globalTraceObjectID]). One number per object, never reused.
+@@ -159,6 +195,7 @@
+ // What NBObject gives its subclasses, for the classes on Metal's bases: the device is this one, and a selector neither this file nor the
+ // base implements is noted (the telemetry's "missing" rows) before it raises.
+ #define NB_ON_METAL_BASE \
++NB_FORWARDING \
+ - (id<MTLDevice>)device {return gDeviceObject;} \
+ - (void)doesNotRecognizeSelector:(SEL)selector { \
+  if(gMissing)gMissing(class_getName(object_getClass(self)),sel_getName(selector)); \
+@@ -204,14 +241,17 @@
+ @property(nonatomic) NmbTextureDescriptor descriptor;
+ @property(nonatomic,strong) NBBuffer *buffer;
+ @property(nonatomic) IOSurfaceRef surface;
+-@property(nonatomic) NSUInteger offset,rowBytes;
++@property(nonatomic) NSUInteger offset,rowBytes,counted;   // counted: the bytes in gLiveBytes (0 for a view or a texture over a buffer)
+ @property(nonatomic,strong) id<MTLTexture> parent;
+ @property(nonatomic) NSUInteger parentLevel,parentSlice;   // a view's first level and slice in its parent
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;
+ @property(nonatomic,readonly) NSUInteger heapOffset;
+ @end
++// The bytes of buffers and textures alive in this process (currentAllocatedSize): each is counted when it is made and taken off in dealloc.
++static std::atomic<uint64_t> gLiveBytes;
+ @implementation NBBuffer
+ NB_ON_METAL_BASE
++- (void)setHandle:(NmbBuffer *)handle {if(_handle)gLiveBytes-=nmb_buffer_length(_handle);_handle=handle;if(handle)gLiveBytes+=nmb_buffer_length(handle);}
+ - (id<MTLHeap>)heap {return _parentHeap;}
+ - (NSUInteger)heapOffset {return nmb_buffer_heap_offset(_handle);}
+ - (BOOL)isAliasable {return nmb_buffer_is_aliasable(_handle);}
+@@ -222,7 +262,7 @@
+ }
+ 
+ - (void)dealloc {
+- const NSUInteger length=nmb_buffer_length(_handle);nmb_buffer_release(_handle);
++ const NSUInteger length=nmb_buffer_length(_handle);if(_handle)gLiveBytes-=length;nmb_buffer_release(_handle);
+  if(_deallocator)_deallocator(_wrapped,length);
+  if(_surfaceOwner)CFRelease(_surfaceOwner);
+ }
+@@ -277,7 +317,7 @@
+ }
+ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
+  if(!d)return false;
+- *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions};
++ *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,0};
+  return true;
+ }
+ @implementation NBTexture
+@@ -291,7 +331,8 @@
+  if(n<=64)journal("A texture makeAliasable n="+std::to_string(n)+" aliasable="+std::to_string(nmb_texture_is_aliasable(_handle)));
+ }
+ 
+-- (void)dealloc {nmb_texture_release(_handle);if(_surface)CFRelease(_surface);}
++- (void)setCounted:(NSUInteger)bytes {gLiveBytes+=bytes;gLiveBytes-=_counted;_counted=bytes;}
++- (void)dealloc {gLiveBytes-=_counted;nmb_texture_release(_handle);if(_surface)CFRelease(_surface);}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+ - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)_descriptor.format;}
+ - (NSUInteger)width {return _descriptor.width;}
+@@ -304,14 +345,14 @@
+ - (MTLResourceOptions)resourceOptions {return (MTLResourceOptions)_descriptor.options;}
+ - (MTLStorageMode)storageMode {return (MTLStorageMode)((_descriptor.options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
+ - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_descriptor.options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
+-- (BOOL)isFramebufferOnly {return NO;}
++- (BOOL)isFramebufferOnly {return _descriptor.rotation!=0;}
+ - (IOSurfaceRef)iosurface {return _surface;}
+ - (NSUInteger)iosurfacePlane {return 0;}
+ - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
+ - (NSUInteger)bufferOffset {return _offset;}
+ - (NSUInteger)bufferBytesPerRow {return _rowBytes;}
+ - (id<MTLTexture>)parentTexture {return _parent;}
+-- (NSUInteger)rotation {return 0;}
++- (NSUInteger)rotation {return _descriptor.rotation;}
+ // iOS 26 texture queries (IOGPUMetalTexture, AGXTexture): textures here are linear and uncompressed, never sparse or shareable.
+ // The size counts the bytes a texture holds: a surface's allocation, a buffer texture's rows, nothing for a view (its parent
+ // holds them); a private texture's is the descriptor's extent at 4 bytes a sample, the runtime keeping no other figure.
+@@ -414,8 +455,13 @@
+   gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
+  }
+ }
++// QuartzCore draws a turned screen into the panel's surface through this (SPI): the texture has the picture's size, the surface the panel's.
++@interface MTLTextureDescriptor (NBRotation)
++@property(nonatomic) NSUInteger rotation;
++@end
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
++ if(surface && [d respondsToSelector:@selector(rotation)])descriptor.rotation=d.rotation;
+  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
+  if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+@@ -1626,6 +1672,32 @@
+  if(!nmb_device_heap_buffer_size_and_align(gDevice,length,options,out))NBLOG(@"native-metal: heapBufferSizeAndAlignWithLength: %@",lastError());
+  return (MTLSizeAndAlign){(NSUInteger)out[0],(NSUInteger)out[1]};
+ }
++// Memory: the CPU and the GPU share all of it. The working set recommended is three quarters, what Apple's phones answer for theirs.
++static uint64_t memorySize() {static uint64_t size;if(!size){size_t length=sizeof size;sysctlbyname("hw.memsize",&size,&length,nullptr,0);}return size;}
++- (NSUInteger)currentAllocatedSize {return gLiveBytes;}
++- (uint64_t)recommendedMaxWorkingSetSize {return memorySize()/4*3;}
++- (uint64_t)sharedMemorySize {return memorySize();}
++- (uint64_t)dedicatedMemorySize {return 0;}
++- (BOOL)supportsSampleCount:(NSUInteger)count {return askAnswer(sel_registerName("supportsTextureSampleCount:"),count)!=0;}
++- (BOOL)metalAssertionsEnabled {return NO;}
++- (void)setMetalAssertionsEnabled:(BOOL)enabled {(void)enabled;}
++- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface {
++ return surface?(id<MTLBuffer>)surfaceBuffer(surface,IOSurfaceGetBaseAddress(surface),IOSurfaceGetAllocSize(surface)):nil;
++}
++// Tile shading: the Adreno has no such stage. A handler must run, or its caller waits for ever.
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(id)d error:(NSError **)error {
++ (void)d;if(error)*error=nbError(@"tile shading is not supported");return nil;
++}
++- (void)newRenderPipelineStateWithTileDescriptor:(id)d completionHandler:(void (^)(id<MTLRenderPipelineState>,NSError *))handler {
++ (void)d;if(handler)handler(nil,nbError(@"tile shading is not supported"));
++}
++// (the dynamic device class takes these methods; they reach its superclass through the runtime, not through super)
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
++ Method method=class_getInstanceMethod(object_getClass(self),selector);
++ if(method)@try {return [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];} @catch(NSException *) {}
++ return metalSignature(selector);
++}
++- (void)forwardInvocation:(NSInvocation *)call {answerNothing(self,call);}
+ - (void)doesNotRecognizeSelector:(SEL)selector {
+  if(gMissing)gMissing("NativeBridgeMetalDevice",sel_getName(selector));
+  noteProblem([NSString stringWithFormat:@"missing device %s",sel_getName(selector)]);
+@@ -1695,7 +1767,7 @@
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
+  if(!handle){NBLOG(@"native-metal: texture refused: %@",lastError());return nil;}
+- NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;return (id<MTLTexture>)texture;
++ NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;texture.counted=texture.allocatedSize;return (id<MTLTexture>)texture;
+ }
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+ // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.

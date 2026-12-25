@@ -27,6 +27,13 @@ for patch in "$Z"/package/ArmSmmu4K-*.patch; do
 done
 
 brew install glslang shaderc spirv-tools vulkan-headers llvm bison flex ninja >/dev/null
+# UniXNU names the translator's patches one by one; this board adds one more.
+python3 - "$U/scripts/build-native-metal-bridge.py" <<'PYSERIES'
+import pathlib,sys
+p=pathlib.Path(sys.argv[1]);t=p.read_text();a="'0017-smaller-pool-blocks.patch'"
+assert t.count(a)==1
+p.write_text(t.replace(a,a+", '0018-program-scope-bindings.patch'"))
+PYSERIES
 LLVM=$(brew --prefix llvm)
 export PATH="$LLVM/bin:$PATH"
 

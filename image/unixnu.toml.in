@@ -1,0 +1,18 @@
+version = 1
+[boot]
+timeout = 0
+default = "xnu"
+[kits]
+autoload = false
+[[entry]]
+id = "xnu"
+title = "iOS 27 on Surface Duo 2"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "@ARGS@"
+[[entry]]
+id = "log"
+title = "Boot log"
+type = "efi"
+path = "fv:7BABEE11-D5CC-4F71-BAF1-FCA6DDFD2175"

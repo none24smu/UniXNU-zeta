@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Build the iOS 27 boot image for the Surface Duo 2.
+
+  ./build.py compile           the kernel, graphics plugin and shell, compiled by GitHub in your fork
+  ./build.py kdk FILE          unpack Apple's Kernel Debug Kit
+  ./build.py ipsw FILE         take the three system images out of the IPSW and decrypt them
+  ./build.py ios               the iOS filesystem and data files       -> out/userdata.img, out/phone/
+  ./build.py firmware DUMP     the UEFI firmware, with the Qualcomm drivers from your phone's partition dump -> out/uefi.bin
+  ./build.py finish            link the KDK extensions into it and seal it     -> out/kernel.macho
+  ./build.py image             device tree + trust cache + kernel + firmware   -> out/boot.img
+  ./build.py boot              start out/boot.img from RAM; nothing is flashed
+  ./build.py log               keep the running phone's USB log open (leave it running in its own terminal)
+  ./build.py install           copy out/phone/ to the running phone; needed once
+  ./build.py wake              turn the screen on and connect buttons and touch
+
+Inputs live in inputs/ (never committed); README.md says where each comes from.
+"""
+import argparse, gzip, hashlib, json, lzma, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, time, uuid, zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT/'ios'), str(ROOT/'phone')]
+import files, filesystem, fixups, usb
+IN, OUT, SCRIPTS = ROOT/'inputs', ROOT/'out', ROOT/'scripts'
+KERNEL = 'mach.development.bcm2837.unstripped.noctf'
+SOURCES = {
+    'xnu': ('https://github.com/apple-oss-distributions/xnu.git', 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f'),
+    'IOStorageFamily': ('https://github.com/apple-oss-distributions/IOStorageFamily.git', '7edb88fbae296fb7c8ce2f64e115e116e566d51c'),
+    'UniXNU': ('https://github.com/none24smu/UniXNU.git', 'b1d4ffce904c3e7b7dcb0a8daa42aecb096f6a1a'),
+    'corecrypto': ('https://github.com/ONLYA/corecrypto-2023.git', '11fba65b12d8830630e248dfa8344caf8b065f26'),
+    'uefi-zeta': ('https://github.com/none24smu/uefi-zeta.git', '765fbe8d71798f4f4a1721ef2e7e5985aca6e520'),
+    'edk2': ('https://github.com/microsoft/mu_basecore.git', 'cfb93724a06ff86ff5ba971413368a7809ee42a5'),
+}
+# UniXNU pins a NativeMetal commit that its own repository no longer has; the fork keeps it.
+os.environ.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='url.https://github.com/none24smu/UniXNU.git.insteadOf',
+                  GIT_CONFIG_VALUE_0='https://github.com/UniXNU/NativeMetal.git')
+TRUST_CACHES = ('043-78069-414.dmg.aea.trustcache', '043-79240-442.dmg.aea.trustcache', '043-78343-514.dmg.trustcache')
+EDK2_PARTS = ['BaseTools/Source/C/BrotliCompress/brotli', 'MdeModulePkg/Library/BrotliCustomDecompressLib/brotli',
+              'MdePkg/Library/BaseFdtLib/libfdt', 'MdePkg/Library/MipiSysTLib/mipisyst', 'SecurityPkg/DeviceSecurity/SpdmLib/libspdm']
+KEXT_ROOTS = ['com.apple.filesystems.apfs', 'com.apple.driver.AppleMobileFileIntegrity',
+              'com.apple.AppleFSCompression.AppleFSCompressionTypeZlib', 'com.apple.filesystems.tmpfs',
+              'com.apple.security.sandbox', 'com.apple.iokit.IOMobileGraphicsFamily', 'com.apple.iokit.IOSurface',
+              'com.apple.iokit.IOHIDFamily']
+BOOT_LIMIT, ARGS_LIMIT, ADT_LIMIT = 128 << 20, 1023, 64 << 20
+OS_VOLUME_UUID = 'BB2A2AC6-95A4-4278-81D6-590531DCFABF'
+
+
+def sha(data): return hashlib.sha256(data).hexdigest()
+
+
+def run(*command, ok=(0,), log=None):
+    result = subprocess.run([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if log: Path(log).write_bytes(result.stdout)
+    if result.returncode not in ok:
+        sys.exit(f'{Path(str(command[0])).name} {Path(str(command[1])).name} failed ({result.returncode})\n'
+                 + result.stdout.decode(errors='replace')[-3000:])
+    return result.stdout
+
+
+def need(path, hint):
+    if not path.exists(): sys.exit(f'missing {path.relative_to(ROOT)}: {hint}')
+    return path
+
+
+def source(name):
+    url, commit = SOURCES[name]
+    path = IN/'src'/name
+    if not (path/'.git').exists():
+        path.mkdir(parents=True, exist_ok=True)
+        run('git', 'init', '-q', path); run('git', '-C', path, 'remote', 'add', 'origin', url)
+    head = subprocess.run(['git', '-C', path, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+    if head != commit:
+        run('git', '-C', path, 'fetch', '-q', '--depth', '1', 'origin', commit)
+        run('git', '-C', path, 'checkout', '-q', '--force', commit)
+    return path
+
+
+def pins(): return json.loads((ROOT/'image/pins.json').read_text())
+
+
+def compile_(args):
+    """Runs the Kernel and Userland workflows in your fork, waits for them and downloads the results. No binaries are published
+    here, because the kernel contains Apple's corecrypto, whose licence lets you build it but not pass it on."""
+    gh = lambda *w: run('gh', *w).decode()
+    repo = args.repo or json.loads(gh('repo', 'view', '--json', 'nameWithOwner'))['nameWithOwner']
+    head = gh('api', f'repos/{repo}/commits/{args.ref}', '--jq', '.sha').strip(); IN.mkdir(exist_ok=True)
+    def find(name):
+        runs = json.loads(gh('run', 'list', '-R', repo, '-w', f'{name}.yml', '-c', head, '--json', 'databaseId,status,conclusion'))
+        return next((str(r['databaseId']) for r in runs if r['status'] != 'completed' or r['conclusion'] == 'success'), None)
+    found = {n: find(n) for n in ('kernel', 'userland')}
+    for name in [n for n in found if not found[n]]:
+        gh('workflow', 'run', f'{name}.yml', '-R', repo, '-r', args.ref)
+        while not found[name]: time.sleep(5); found[name] = find(name)
+    for name, ident in found.items():
+        print(f'{name}: https://github.com/{repo}/actions/runs/{ident}', flush=True)
+    for ident in found.values(): run('gh', 'run', 'watch', ident, '-R', repo, '--exit-status', '--interval', 60)
+    with tempfile.TemporaryDirectory(dir=IN) as scratch:
+        work = Path(scratch); gh('run', 'download', found['kernel'], '-R', repo, '-n', 'kernel', '-D', work/'kernel')
+        for name in ('gpu-userland', 'shell'): gh('run', 'download', found['userland'], '-R', repo, '-n', name, '-D', work/name)
+        run(sys.executable, ROOT/'phone/package.py', '--shell', work/'shell', '--plugin', work/'gpu-userland', '--output', work/'userland')
+        for name in ('kernel', 'userland'): shutil.rmtree(IN/name, ignore_errors=True); (work/name).replace(IN/name)
+    print('inputs/kernel and inputs/userland are ready')
+
+
+def kdk(args):
+    """Kernel_Debug_Kit_26.5.2_build_25F84.dmg: a disk image with a package with a pbzx-compressed cpio archive in it."""
+    if (IN/'KDK').exists(): sys.exit('inputs/KDK is already there')
+    with tempfile.TemporaryDirectory(dir=IN) as scratch:
+        work = Path(scratch); new = work/'root'; new.mkdir()
+        run('7z', 'x', '-y', f'-o{work}', args.file.resolve(), '*/KernelDebugKit.pkg', ok=(0, 1, 2))
+        run('7z', 'x', '-y', f'-o{work}', next(work.glob('*/KernelDebugKit.pkg')), 'KDK.pkg/Payload')
+        unpack = subprocess.Popen(['cpio', '-idm', '--quiet', './System/Library/Extensions/*', './System/Library/Kernels/kernel.development.vmapple'],
+                                  cwd=new, stdin=subprocess.PIPE)
+        expand = lambda b: lzma.decompress(b) if b[:6] == b'\xfd7zXZ\0' else b
+        with (work/'KDK.pkg/Payload').open('rb') as f, ThreadPoolExecutor(8) as pool:
+            if f.read(4) != b'pbzx': sys.exit('not the expected package')
+            f.read(8); more = True
+            while more:
+                chunks = []
+                while len(chunks) < 16 and (more := len(head := f.read(16)) == 16): chunks.append(f.read(struct.unpack('>QQ', head)[1]))
+                for data in pool.map(expand, chunks): unpack.stdin.write(data)
+        unpack.stdin.close()
+        if unpack.wait(): sys.exit('unpacking the package failed')
+        new.replace(IN/'KDK')
+    print('inputs/KDK is ready')
+
+
+def ipsw_file():
+    note = need(IN/'ipsw-path', 'run ./build.py ipsw FILE'); return Path(note.read_text().strip())
+
+
+def ipsw(args):
+    IN.mkdir(exist_ok=True); path = args.file.resolve(); images = pins()['images']
+    with zipfile.ZipFile(path) as archive:
+        if images['main'] not in archive.namelist(): sys.exit('this is not iPhone19,4_27.1_24A94425_Restore.ipsw')
+        for key, name in images.items():
+            target = IN/f'{key}.dmg'
+            if target.exists(): continue
+            print('extracting', name, flush=True); part = IN/name
+            with archive.open(name) as a, part.open('wb') as b: shutil.copyfileobj(a, b, 8 << 20)
+            if name.endswith('.aea'):
+                # Apple serves the key for each image; the ipsw tool asks for it.
+                (IN/'decrypted').mkdir(exist_ok=True); run('ipsw', 'fw', 'aea', part, '-o', IN/'decrypted'); part.unlink(); (IN/'decrypted'/part.stem).replace(target)
+            else: part.replace(target)
+    (IN/'ipsw-path').write_text(f'{path}\n')
+
+
+def ios(args):
+    images = {n: need(IN/f'{n}.dmg', 'run ./build.py ipsw FILE') for n in ('main', 'system', 'app')}
+    tool = shutil.which('apfs-fuse') or sys.exit('apfs-fuse is not installed, see README.md')
+    need(IN/'userland', 'run ./build.py compile'); size = args.userdata_bytes
+    if not size:
+        reply = fastboot(args.serial, 'getvar', 'partition-size:userdata'); found = re.search(r'userdata:\s*(?:0x)?([0-9a-fA-F]+)', reply)
+        if not found: sys.exit('connect the phone in fastboot so its storage size can be read, or pass --userdata-bytes')
+        size = int(found[1], 16)
+    OUT.mkdir(exist_ok=True); work = OUT/'ios'
+    with filesystem.mounted(tool, images, work) as mounts:
+        if not (IN/'firmware').is_dir(): print('note: no inputs/firmware, so no battery sensor, Wi-Fi or Bluetooth firmware is included')
+        files.prepare(mounts['main'], mounts['system'], IN/'userland', IN/'firmware', OUT/'phone')
+        filesystem.build(ROOT/'ios/recipe.tar.xz', images, mounts, work, OUT/'userdata.img', size)
+        fixups.build(ROOT/'ios/fixups.tar.xz', mounts['main'], work, OUT/'text-fixups.bin', pins()['compatibility_table'])
+    print('out/userdata.img and out/phone are ready')
+
+
+def patched(name, patch, where='.'):
+    path = source(name); target = path/where; mark = path/'.git/zeta-patched'
+    if where != '.' and not (target/'.git').exists(): run('git', '-C', path, 'submodule', 'update', '-q', '--init', '--depth', '1', where)
+    text = (ROOT/'firmware/patches'/patch).read_bytes()
+    if not mark.exists() or mark.read_text() != sha(text):
+        run('git', '-C', target, 'reset', '-q', '--hard'); run('git', '-C', target, 'clean', '-fdq')
+        run('git', '-C', target, 'apply', ROOT/'firmware/patches'/patch); mark.write_text(sha(text))
+    return path
+
+
+def firmware(args):
+    unixnu = patched('UniXNU', 'darwinboot.patch', 'drivers/DarwinBoot'); uefi = patched('uefi-zeta', 'uefi-zeta.patch'); edk2 = source('edk2')
+    run('git', '-C', edk2, 'submodule', 'update', '-q', '--init', '--depth', '1', *EDK2_PARTS)
+    os.environ['UNIXNU_UEFI'] = str(uefi); OUT.mkdir(exist_ok=True)
+    run(sys.executable, SCRIPTS/'extract-files.py', args.dump.resolve())
+    run(sys.executable, SCRIPTS/'import-zeta-uefi.py')
+    log = OUT/'firmware.log'; print('building the firmware, log in out/firmware.log', flush=True)
+    with log.open('wb') as f:
+        done = subprocess.run(['./unixnu', 'build', 'firmware', '-D', ROOT, '--uefi', uefi, '--edk2', edk2], cwd=unixnu, stdout=f, stderr=subprocess.STDOUT)
+    if done.returncode: sys.exit('the firmware build failed, see out/firmware.log')
+    built = max(uefi.glob('Build/zetaPkg/*_CLANGPDB/FV/SILICIUM_UEFI.fd'), key=lambda p: p.stat().st_mtime)
+    # What the bootloader starts: a small shim and the firmware, compressed, then the phone's own device tree.
+    sys.path.insert(0, str(unixnu/'scripts')); from unixnu import bootimg, config
+    settings = config.load_toml(uefi/'Resources/Configs/zeta.toml'); volume = built.read_bytes()
+    with tempfile.TemporaryDirectory() as scratch:
+        shim = bootimg.compile_shim(uefi, settings['uefi_fd']['base'], settings['uefi_fd']['size'],
+                                    settings.get('boot_shim', {}).get('requires_kernel_header', True), Path(scratch))
+    (OUT/'uefi.bin').write_bytes(gzip.compress(shim+volume, mtime=0)+need(ROOT/'build/zeta/zeta.dtb', 'the device tree step failed').read_bytes())
+    print('out/uefi.bin', sha((OUT/'uefi.bin').read_bytes()))
+
+
+def finish(args):
+    native = need(IN/'kernel'/KERNEL, 'run ./build.py compile')
+    kdk = need(IN/'KDK', 'the extracted macOS 26.5 KDK, build 25F84')/'System/Library'
+    crypto = source('corecrypto')
+    ext, vmapple = kdk/'Extensions', kdk/'Kernels/kernel.development.vmapple'
+    binary = lambda name: ext/f'{name}.kext/Contents/MacOS/{name}'
+    work = OUT/'finish'; shutil.rmtree(work, ignore_errors=True); work.mkdir(parents=True)
+    done = OUT/'kernel.macho'; done.unlink(missing_ok=True)
+    fat = binary('apfs').read_bytes()
+    slices = [struct.unpack_from('>5I', fat, 8+20*i) for i in range(struct.unpack_from('>I', fat, 4)[0])]
+    offset, size = next((o, z) for cpu, _, o, z, _ in slices if cpu == 0x100000c)
+    apfs = work/'apfs'; apfs.write_bytes(fat[offset:offset+size])
+    xnu, storage, unixnu = source('xnu'), source('IOStorageFamily'), source('UniXNU')
+    roots = [x for r in KEXT_ROOTS for x in ('--root', r)]
+    py = sys.executable
+    audits = [
+        (['audit-zeta-apfs-closure.py', '--native', native, '--kdk-extensions', ext, '--output', work/'closure.json', *roots], (0,)),
+        (['audit-zeta-apfs-vtables.py', '--native', native, '--kdk-kernel', vmapple, '--kdk-storage', binary('IOStorageFamily'),
+          '--apfs', apfs, '--output', work/'vtables.json'], (0,)),
+        # Exit 3 reports two providers it cannot prove (AppleEffaceableStorage, CoreAnalyticsHub); the phone never uses them.
+        (['audit-zeta-apfs-extra-vtables.py', '--native', native, '--xnu-source', xnu, '--storage-source', storage,
+          '--output', work/'extra-vtables.json', '--kdk-provider', vmapple, '--kdk-provider', binary('IOStorageFamily'),
+          '--kdk-provider', binary('AppleEffaceableStorage'), '--kdk-provider', binary('CoreAnalyticsFamily'),
+          '--apfs', apfs, '--apfs', binary('AppleMobileFileIntegrity'), '--apfs', binary('AppleFSCompressionTypeZlib')], (0, 3)),
+    ]
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda a: run(py, SCRIPTS/a[0][0], *a[0][1:], ok=a[1], log=work/(a[0][0]+'.log')), audits))
+    prelink = work/'prelink'
+    run(py, SCRIPTS/'emit-zeta-apfs-prelink.py', '--native', native, '--closure', work/'closure.json', '--vtables', work/'vtables.json',
+        '--extra-vtables', work/'extra-vtables.json', '--kdk-extensions', ext, '--xnu-source', xnu, '--storage-source', storage,
+        '--crypto-source', crypto, '--output', prelink, log=work/'prelink.log')
+    run(py, SCRIPTS/'patch-zeta-kernel-probe.py', prelink/'kernel.macho', '--output', done, '--stage', 'arm-init',
+        '--reset-after', '_load_init_program', '--in', '_bsdinit_task', '--guard-early-faults', '--allow-interrupts',
+        '--allow-vm-faults', '--allow-user-exceptions', '--poll-native-usb', '--log-faults', '--fault-guards-only', log=work/'guards.log')
+    run(py, unixnu/'scripts/seal-source-crypto-kernel.py', '--static-if-defaults', done, log=work/'seal.log')
+    print(f'out/kernel.macho {sha(done.read_bytes())}')
+
+
+def device_tree(output):
+    """This phone's device tree. The chip ID seeds its UUID and Wi-Fi/Bluetooth addresses, so every phone gets its own."""
+    seed = IN/'chip-id'
+    if not seed.exists():
+        seed.write_text(os.urandom(8).hex()+'\n'); seed.chmod(0o600)
+    table = need(OUT/'text-fixups.bin', 'run ./build.py ios')
+    want = pins()['compatibility_table']
+    if sha(table.read_bytes()) != want: sys.exit('inputs/text-fixups-ios27.bin is not the table this build uses')
+    fixups = [x for line in (ROOT/'image/text-fixups.txt').read_text().split() for x in ('--text-fixup', line)]
+    run(sys.executable, SCRIPTS/'make-zeta-ios27-adt.py', '--output', output, '--dram-size', '0x200000000',
+        '--owned-memory-size', '0x140000000', '--unique-chip-id', seed.read_text().strip(), '--chip-id', '8350',
+        '--root-match-volume-uuid', OS_VOLUME_UUID, '--packed-data-ramdisk', '--persistent-data',
+        '--trust-cache', '--csr-config', '0x2', '--gpu-firmware', need(IN/'gpu-firmware', 'a660_gmu.bin, a660_sqe.fw, a660_zap.elf'),
+        *fixups, '--ios27-text-fixups', table)
+    if output.stat().st_size >= ADT_LIMIT: sys.exit('device tree is larger than the firmware reads')
+
+
+def trust_cache(output):
+    """Apple's lists from the IPSW, the hashes of the files this port changes, and any program of yours not listed yet."""
+    module = lambda ident, rows: struct.pack('<I16sI', 2, ident, len(rows))+b''.join(rows)
+    rows = []
+    with zipfile.ZipFile(ipsw_file()) as archive:
+        for name in TRUST_CACHES:
+            data = archive.read('Firmware/'+name)
+            at = next(i for i in range(20, len(data)-24) if data[i:i+4] == b'\2\0\0\0' and i+24+24*struct.unpack_from('<I', data, i+20)[0] == len(data))
+            rows += [data[i:i+24] for i in range(at+24, len(data), 24)]
+    rows.sort(); ident = lambda rows: uuid.uuid5(uuid.NAMESPACE_URL, 'zeta-trust:'+sha(b''.join(r[:20] for r in rows))).bytes
+    modules = [module(ident(rows), rows)]; known = {r[:20] for r in rows}
+    for item in json.loads((ROOT/'image/trust.json').read_text()):
+        entries = [bytes.fromhex(e) for e in item['entries']]; known |= {e[:20] for e in entries}
+        modules.append(module(bytes.fromhex(item['uuid']), entries))
+    tree = need(OUT/'phone/manifest.json', 'run ./build.py ios').parent; extra = set()
+    for item in json.loads((tree/'manifest.json').read_text()):
+        value = files.cdhash((tree/item['path'].lstrip('/')).read_bytes())
+        if value and value not in known: extra.add(value); print(f'  trusting {item["path"]} {value.hex()}')
+    if extra: extra = [e+bytes([2, 0, 0, 0]) for e in sorted(extra)]; modules.append(module(ident(extra), extra))
+    at = 4+4*len(modules); index = b''
+    for m in modules: index += struct.pack('<I', at); at += len(m)
+    output.write_bytes(struct.pack('<I', len(modules))+index+b''.join(modules))
+
+
+def image(args):
+    macho = need(OUT/'kernel.macho', 'run ./build.py finish')
+    firmware = need(OUT/'uefi.bin', 'run ./build.py firmware DUMP').read_bytes()
+    tree = OUT/'kernel.macho.adt'; device_tree(tree)
+    trust = OUT/'kernel.macho.trustcache'; trust_cache(trust)
+    boot_args = ' '.join((ROOT/'image/boot-args.txt').read_text().split())
+    if len(boot_args) > ARGS_LIMIT: sys.exit(f'boot arguments are {len(boot_args)} bytes, the limit is {ARGS_LIMIT}')
+    toml = OUT/'unixnu.toml'; toml.write_text((ROOT/'image/unixnu.toml.in').read_text().replace('@ARGS@', boot_args))
+    members = {'Payloads/kernel.macho': macho, 'Payloads/kernel.macho.adt': tree,
+               'Payloads/kernel.macho.trustcache': trust,
+               'Payloads/scratch-data.img': need(OUT/'data-anchor.img', 'run ./build.py ios'), 'unixnu.toml': toml}
+    payload = OUT/'payload.img'; payload.unlink(missing_ok=True)
+    os.environ.update(SOURCE_DATE_EPOCH='1766102400', TZ='UTC')
+    with payload.open('wb') as f: f.truncate(124 << 20)
+    run('mformat', '-i', payload, '-F', '-v', 'ZETAESP', '-N', '27270001', '-T', (124 << 20)//512, '-h', 16, '-s', 63, '::')
+    for d in ('EFI', 'EFI/UniXNU', 'EFI/UniXNU/Payloads'): run('mmd', '-i', payload, f'::/{d}')
+    for name, path in members.items():
+        run('mcopy', '-i', payload, path, f'::/EFI/UniXNU/{name}')
+        if run('mcopy', '-n', '-i', payload, f'::/EFI/UniXNU/{name}', '-') != path.read_bytes(): sys.exit(f'{name} did not read back')
+    # Android boot image, header version 1
+    ramdisk, page = payload.read_bytes(), 4096
+    pad = lambda b: b+bytes(-len(b) % page)
+    digest = hashlib.sha1()
+    for part in (firmware, ramdisk, b'', b''): digest.update(part); digest.update(struct.pack('<I', len(part)))
+    header = struct.pack('<8s10I16s512s32s1024sIQI', b'ANDROID!', len(firmware), 0x8000, len(ramdisk), 0x1000000, 0, 0,
+                         0x1e00000, page, 1, 0, b'', b'', digest.digest(), b'', 0, 0, 1648)
+    result = pad(header)+pad(firmware)+pad(ramdisk)
+    if len(result) > BOOT_LIMIT: sys.exit('boot.img does not fit the 128 MiB boot partition')
+    (OUT/'boot.img').write_bytes(result)
+    print(f'out/boot.img {len(result)} bytes {sha(result)}')
+
+
+def fastboot(serial, *words):
+    command = ['fastboot', *(['-s', serial] if serial else []), *words]
+    return subprocess.run(command, capture_output=True, text=True, timeout=30).stderr
+
+
+def boot(args):
+    if 'surfaceduo2' not in fastboot(args.serial, 'getvar', 'product'): sys.exit('no Surface Duo 2 in fastboot')
+    os.execvp('fastboot', ['fastboot', *(['-s', args.serial] if args.serial else []), 'boot', str(need(OUT/'boot.img', 'run ./build.py image'))])
+
+
+def log(args):
+    OUT.mkdir(exist_ok=True); old = OUT/'log'
+    if old.exists(): old.rename(OUT/time.strftime('log-%Y%m%d-%H%M%S'))
+    serial = ['--device-serial', args.serial] if args.serial else []
+    os.execv(sys.executable, [sys.executable, str(SCRIPTS/'capture-usb-log.py'), *serial, '--duration', '0', '--keep-running', '--quiet', '--output', str(OUT/'log')])
+
+
+def install(args): usb.install(need(OUT/'phone', 'run ./build.py ios'), need(OUT/'log', 'run ./build.py log in another terminal'))
+def wake(args): usb.wake(need(OUT/'log', 'run ./build.py log in another terminal'))
+
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+commands = parser.add_subparsers(dest='command', required=True)
+for name in ('compile', 'kdk', 'ipsw', 'ios', 'firmware', 'finish', 'image', 'boot', 'log', 'install', 'wake'):
+    p = commands.add_parser(name)
+    if name == 'compile': p.add_argument('--repo', help='default: the repository this folder was cloned from'); p.add_argument('--ref', default='main')
+    if name in ('kdk', 'ipsw'): p.add_argument('file', type=Path)
+    if name == 'firmware': p.add_argument('dump', type=Path, help='folder with xbl_b.img and the other files in proprietary-files.txt')
+    if name == 'ios': p.add_argument('--userdata-bytes', type=lambda v: int(v, 0), help='size of the userdata partition, if the phone is not connected')
+    if name in ('ios', 'boot', 'log'): p.add_argument('--serial', help='needed when several phones are connected')
+arguments = parser.parse_args()
+globals()[{'compile': 'compile_'}.get(arguments.command, arguments.command)](arguments)

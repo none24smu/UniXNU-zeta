@@ -1,0 +1,78 @@
+[
+ {
+  "volume": "main",
+  "source": "usr/libexec/configd",
+  "original_sha256": "746ea1488120303dfdd2bdd303c685f21e1d386e6f039c11df95734d6329899a",
+  "sha256": "c66819707f066cb4a1f1114ae97edfb2b09eb0abc821d2bae8caaac88aaaf20a",
+  "edits": [
+   [
+    621249,
+    "01"
+   ],
+   [
+    621274,
+    "1a"
+   ]
+  ]
+ },
+ {
+  "volume": "main",
+  "source": "usr/libexec/containermanagerd",
+  "original_sha256": "6b17718c68341c00f9cff42b24dbb1770bb12d3d1cdad12b1a8447aaff4f9c20",
+  "sha256": "06aebcf24045041d3df2f20e9d5d5aee4ffb6578aed46edf30d49a4b56f3f0d9",
+  "edits": [
+   [
+    33249,
+    "01"
+   ],
+   [
+    33274,
+    "1a"
+   ]
+  ]
+ },
+ {
+  "volume": "main",
+  "source": "usr/libexec/containermanagerd_system",
+  "original_sha256": "626d1ee5190be52d948ae066d2439e1e06470484b91badc3af4eedcd5c636a67",
+  "sha256": "5052b1701247e526310162b7d9f1fc25f636a619c0c0ca512b15b1afd21dc489",
+  "edits": [
+   [
+    33249,
+    "01"
+   ],
+   [
+    33274,
+    "1a"
+   ]
+  ]
+ },
+ {
+  "volume": "system",
+  "source": "usr/lib/libobjc-trampolines.dylib",
+  "original_sha256": "ce6ad3551dcd442d0b2ab172d93a5323d5976746e62a8fea8fc4161185e5dcc1",
+  "sha256": "da0acbb7a4b96dad517029d842fa7ee63f25cb7d10c08813339c54e6a8a88f1a",
+  "edits": [
+   [
+    8,
+    "00000000"
+   ],
+   [
+    16400,
+    "00021fd6"
+   ],
+   [
+    49594,
+    "1a"
+   ],
+   [
+    49738,
+    "1b651a0315ac5de5ca3d37829be7ed3ecc726de5db0ca5f17af0f33676268d3c"
+   ],
+   [
+    49866,
+    "806a0135e0895de57ea244018835eb8179eb2618913ca701453a464bdf1448ab"
+   ]
+  ]
+ }
+]

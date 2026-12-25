@@ -290,7 +290,14 @@ def image(args):
     firmware = need(OUT/'uefi.bin', 'run ./build.py firmware DUMP').read_bytes()
     tree = OUT/'kernel.macho.adt'; device_tree(tree)
     trust = OUT/'kernel.macho.trustcache'; trust_cache(trust)
-    boot_args = ' '.join((ROOT/'image/boot-args.txt').read_text().split())
+    normal = (ROOT/'image/boot-args.txt').read_text().split()
+    # The kernel stops on a phone that lacks the files install copies. These two images leave out the options that need them.
+    fresh = [a for a in normal if a.split('=')[0] not in ('ios27-owner-runtime', 'zeta-air-probe')]
+    for name, words in (('install-1.img', fresh), ('install-2.img', fresh+['ios27-owner-runtime=1']), ('boot.img', normal)):
+        assemble(name, ' '.join(words), macho, firmware, tree, trust)
+
+
+def assemble(name, boot_args, macho, firmware, tree, trust):
     if len(boot_args) > ARGS_LIMIT: sys.exit(f'boot arguments are {len(boot_args)} bytes, the limit is {ARGS_LIMIT}')
     toml = OUT/'unixnu.toml'; toml.write_text((ROOT/'image/unixnu.toml.in').read_text().replace('@ARGS@', boot_args))
     members = {'Payloads/kernel.macho': macho, 'Payloads/kernel.macho.adt': tree,
@@ -301,9 +308,9 @@ def image(args):
     with payload.open('wb') as f: f.truncate(124 << 20)
     run('mformat', '-i', payload, '-F', '-v', 'ZETAESP', '-N', '27270001', '-T', (124 << 20)//512, '-h', 16, '-s', 63, '::')
     for d in ('EFI', 'EFI/UniXNU', 'EFI/UniXNU/Payloads'): run('mmd', '-i', payload, f'::/{d}')
-    for name, path in members.items():
-        run('mcopy', '-i', payload, path, f'::/EFI/UniXNU/{name}')
-        if run('mcopy', '-n', '-i', payload, f'::/EFI/UniXNU/{name}', '-') != path.read_bytes(): sys.exit(f'{name} did not read back')
+    for member, path in members.items():
+        run('mcopy', '-i', payload, path, f'::/EFI/UniXNU/{member}')
+        if run('mcopy', '-n', '-i', payload, f'::/EFI/UniXNU/{member}', '-') != path.read_bytes(): sys.exit(f'{member} did not read back')
     # Android boot image, header version 1
     ramdisk, page = payload.read_bytes(), 4096
     pad = lambda b: b+bytes(-len(b) % page)
@@ -312,9 +319,9 @@ def image(args):
     header = struct.pack('<8s10I16s512s32s1024sIQI', b'ANDROID!', len(firmware), 0x8000, len(ramdisk), 0x1000000, 0, 0,
                          0x1e00000, page, 1, 0, b'', b'', digest.digest(), b'', 0, 0, 1648)
     result = pad(header)+pad(firmware)+pad(ramdisk)
-    if len(result) > BOOT_LIMIT: sys.exit('boot.img does not fit the 128 MiB boot partition')
-    (OUT/'boot.img').write_bytes(result)
-    print(f'out/boot.img {len(result)} bytes {sha(result)}')
+    if len(result) > BOOT_LIMIT: sys.exit(f'{name} does not fit the 128 MiB boot partition')
+    (OUT/name).write_bytes(result)
+    print(f'out/{name} {len(result)} bytes {sha(result)}')
 
 
 def fastboot(serial, *words):
@@ -335,7 +342,31 @@ def log(args):
     os.execv(sys.executable, [sys.executable, str(SCRIPTS/'capture-usb-log.py'), *serial, '--duration', '0', '--keep-running', '--quiet', '--output', str(OUT/'log')])
 
 
-def install(args): usb.install(need(OUT/'phone', 'run ./build.py ios'), need(OUT/'log', 'run ./build.py log in another terminal'))
+def install(args):
+    tree, capture = need(OUT/'phone', 'run ./build.py ios'), need(OUT/'log', 'run ./build.py log in another terminal')
+    serial = ['-s', args.serial] if args.serial else []
+    def waiting():
+        lines = subprocess.run(['fastboot', 'devices'], capture_output=True, text=True).stdout.splitlines()
+        return any(l.split() and (not args.serial or l.split()[0] == args.serial) for l in lines)
+    def start(name):
+        if 'surfaceduo2' not in fastboot(args.serial, 'getvar', 'product'): sys.exit('no Surface Duo 2 in fastboot')
+        (capture/'send').unlink(missing_ok=True); at = (capture/'serial.log').stat().st_size; print('starting', name, flush=True)
+        subprocess.run(['fastboot', *serial, 'boot', str(need(OUT/name, 'run ./build.py image'))], check=True, capture_output=True)
+        for _ in range(90):
+            with (capture/'serial.log').open('rb') as f: f.seek(at); text = f.read()
+            if b'OwnerData: stage=4 status=0' in text: return time.sleep(3)
+            time.sleep(1)
+        sys.exit(f'{name} did not start; hold power and volume down until the phone is in fastboot, then run ./build.py install again')
+    def leave():
+        (capture/'.restart').write_bytes(b'\0ZETA:REBOOT-BOOTLOADER\n'); (capture/'.restart').rename(capture/'send')
+        for _ in range(60):
+            if waiting(): return
+            time.sleep(1)
+        sys.exit('the phone did not return to fastboot; hold power and volume down, then run ./build.py install again')
+    if not waiting(): return usb.install(tree, capture)       # iOS is running: only copy what changed
+    start('install-1.img'); usb.install(tree, capture, ['/private/var/Library/libobjc-trampolines.dylib']); leave()
+    start('install-2.img'); usb.install(tree, capture); leave()
+    start('boot.img'); print('installed; give iOS a minute, then run ./build.py wake')
 def wake(args): usb.wake(need(OUT/'log', 'run ./build.py log in another terminal'))
 
 
@@ -347,6 +378,6 @@ for name in ('compile', 'kdk', 'ipsw', 'ios', 'firmware', 'finish', 'image', 'bo
     if name in ('kdk', 'ipsw'): p.add_argument('file', type=Path)
     if name == 'firmware': p.add_argument('dump', type=Path, help='folder with xbl_b.img and the other files in proprietary-files.txt')
     if name == 'ios': p.add_argument('--userdata-bytes', type=lambda v: int(v, 0), help='size of the userdata partition, if the phone is not connected')
-    if name in ('ios', 'boot', 'log'): p.add_argument('--serial', help='needed when several phones are connected')
+    if name in ('ios', 'boot', 'log', 'install'): p.add_argument('--serial', help='needed when several phones are connected')
 arguments = parser.parse_args()
 globals()[{'compile': 'compile_'}.get(arguments.command, arguments.command)](arguments)

@@ -70,6 +70,5 @@ def prepare(main, system, userland, firmware, out):
         add(f'{NGPU}/addons/{bundle}/{name}', (userland/bundle/name).read_bytes(), mode)      # Info.plist last: it activates the bundle
     if firmware.is_dir():
         for item in sorted(firmware.iterdir()): add(f'{NGPU}/firmware/{item.name}', item.read_bytes(), 0o644)
-    add(f'{NGPU}/installed', b'1\n', 0o644)      # last: the kernel starts iOS when this file exists
     (out/'manifest.json').write_text(json.dumps(manifest, indent=1)+'\n')
     return manifest

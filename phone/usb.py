@@ -25,10 +25,10 @@ def same(shell, remote, data):
     return True
 
 
-def install(tree, capture):
+def install(tree, capture, only=None):
     """Copy out/phone to the data volume. Files already there and identical are skipped, so it can be run again."""
     shell = module('zeta-shell').Shell(capture, 15)
-    manifest = json.loads((tree/'manifest.json').read_text()); made = set(); left = sum(m['bytes'] for m in manifest)
+    manifest = [m for m in json.loads((tree/'manifest.json').read_text()) if not only or m['path'] in only]; made = set(); left = sum(m['bytes'] for m in manifest)
     for item in manifest:
         remote = item['path']; data = (tree/remote.lstrip('/')).read_bytes(); start = time.time()
         for parent in reversed(Path(remote).parents):

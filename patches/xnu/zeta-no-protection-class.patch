@@ -1,0 +1,24 @@
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -83,6 +83,7 @@
+ #include <sys/kauth.h>
+ #include <sys/mount.h>
+ #include <sys/mount_internal.h>
++#include <sys/content_protection.h>
+ #include <sys/time.h>
+ #include <sys/disk.h>
+ #include <sys/vnode_internal.h>
+@@ -2900,6 +2901,13 @@
+ 		goto out;
+ 	}
+ 
++	/* The Surface Duo 2's storage has no data protection and the volume says so, but APFS still names a class, C, for every file.
++	 * iOS takes folders it wants unprotected for damaged then, and sets no class on such a volume (PosterBoard: no wallpaper).
++	 * Say what is true for every file here: class D, NSFileProtectionNone. */
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
++		VATTR_RETURN(vap, va_dataprotect_class, PROTECTION_CLASS_D);
++	}
++
+ 	/*
+ 	 * If extended security data was requested but not returned, try the fallback
+ 	 * path.

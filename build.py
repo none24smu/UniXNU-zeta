@@ -319,7 +319,8 @@ def image(args):
 
 def fastboot(serial, *words):
     command = ['fastboot', *(['-s', serial] if serial else []), *words]
-    return subprocess.run(command, capture_output=True, text=True, timeout=30).stderr
+    try: return subprocess.run(command, capture_output=True, text=True, timeout=180).stderr
+    except subprocess.TimeoutExpired: sys.exit('the phone does not answer; restart it into fastboot (hold power and volume down) and try again')
 
 
 def boot(args):

@@ -14,7 +14,7 @@ import numpy as np
 
 BLOCK = 4096
 CACHE = 'System/Library/Caches/com.apple.dyld'
-SPARSE, RAW, FILL, SKIP = 0xed26ff3a, 0xcac1, 0xcac2, 0xcac3
+SPARSE, RAW, SKIP = 0xed26ff3a, 0xcac1, 0xcac3
 
 
 def digest(path):
@@ -181,7 +181,7 @@ def write(recipe, sources, starts, runs, output, partition, store):
         for start, n, copied in pieces if region['name'] == 'data store' else ():
             for page in range(max(start+shift, at), min(start+shift+n, at+len(data)//BLOCK)) if copied else ():
                 saved[page-shift] = data[(page-at)*BLOCK:(page-at+1)*BLOCK]
-    first, count = (r.tolist() for r in runs); position = 0; chunks = 0; limit = (64 << 20)//BLOCK
+    first, count = (r.tolist() for r in runs); position = 0; chunks = 0; limit = (64 << 20)//BLOCK; zeros = memoryview(bytes(2048*BLOCK))
     temporary = output.with_suffix('.part')
     with temporary.open('wb') as out:
         out.write(bytes(28)); cursor = 0
@@ -198,8 +198,11 @@ def write(recipe, sources, starts, runs, output, partition, store):
                 at = region['bytes']//BLOCK-left-n
                 if src == 0:
                     note(region, at, n)
-                    flush(); out.write(struct.pack('<HHIII', FILL, 0, n, 16, 0)); chunks += 1
-                    while n: k = min(n, 2048); h.update(bytes(k*BLOCK)); n -= k
+                    # Not a FILL chunk: the phone's bootloader writes those so slowly that 4 GB of them resets it before the end,
+                    # after fastboot has already reported success.
+                    while n:
+                        k = min(n, 2048); b = zeros[:k*BLOCK]; h.update(b); pending.append(b); size += k; n -= k
+                        if size >= limit: flush()
                     continue
                 src -= 1
                 while n:

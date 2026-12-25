@@ -3,7 +3,7 @@
 Every piece is off unless its boot-arg is given, so one kernel carries all of them. The boot-args line is limited to 1023
 bytes and the running image already uses 1013, so `zhw=<n>` turns them on in one argument: bit 0 ADSP + battery, bit 1
 Wi-Fi with mip's whole verified profile below (and `wifi_fw=amss.bin`), bit 2 power + volume keys, bits 4..6 the
-Bluetooth mode. `zhw=87` is everything with the Bluetooth LE scan; a long argument, when given, wins over zhw. Firmware is the Duo's own, copied to
+Bluetooth mode. The image uses `zhw=103`: battery, Wi-Fi, keys and the native Bluetooth stack. `zhw=87` has the Bluetooth LE scan instead; a long argument, when given, wins over zhw. Firmware is the Duo's own, copied to
 `/private/var/ngpu/firmware/` by `./build.py install` (sources: `dsp_a`
 image/adsp.*, `modem_a` image/{amss,amss20,m3,regdb}.bin + bdwlan.elf, `bluetooth_a` image/hpbtfw10.tlv + hpnv10.*).
 

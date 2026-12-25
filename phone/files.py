@@ -2,7 +2,7 @@
 """The files iOS needs on the phone's data volume besides the IPSW's own.
 
   Apple's files, minimally changed  - from your IPSW, with the byte edits in edits.json (four daemons, one library)
-  launchd's job list                - Apple's, plus one job that starts the USB shell
+  launchd's job list                - Apple's, plus the three jobs below
   graphics plugin, shell, helper    - open source; built by this repository's workflows, attached to its release
   radio and sensor firmware         - from your own phone's vendor image
 """
@@ -19,6 +19,14 @@ JOB = {'Label': 'org.unixnu.zeta.userspace-shell', 'ProgramArguments': ['/System
        'WorkingDirectory': '/private/var/ngpu/shell', 'StandardOutPath': '/private/var/ngpu/shell/agent.stdout',
        'StandardErrorPath': '/private/var/ngpu/shell/agent.stderr'}
 JOB_NAME = 'org.blu-sharky.adrenoprobed.plist'      # the name the kernel's job-cache redirect allows
+TOOLS = '/System/Library/Extensions/ZetaShellAgent.bundle/'     # where the kernel shows iOS the addons folder
+# iOS decides by the hinge and the way the phone is held which screen it lights and where the dock goes. Until this phone's own
+# sensors have drivers, zeta-orient reports it as open flat and held wide. display-control brings buttons and touch to iOS.
+def job(name, log, *words):
+    return {'Label': 'org.unixnu.zeta.'+name, 'ProgramArguments': [TOOLS+words[0], *words[1:]], 'UserName': 'root', 'RunAtLoad': True,
+            'KeepAlive': True, 'ThrottleInterval': 2, 'ProcessType': 'Interactive', 'WorkingDirectory': '/private/var/ngpu/shell',
+            'StandardOutPath': f'/private/var/ngpu/shell/{log}', 'StandardErrorPath': f'/private/var/ngpu/shell/{log}'}
+MORE_JOBS = [job('sensors', 'sensors.log', 'zeta-orient', '1'), job('input', 'input-bridge.log', 'display-control', 'input-bridge-native', '3600')]
 
 
 def sha(data): return hashlib.sha256(data).hexdigest()
@@ -54,15 +62,16 @@ def prepare(main, system, userland, firmware, out):
         for at, value in item['edits']: data[at:at+len(value)//2] = bytes.fromhex(value)
         if sha(data) != item['sha256']: sys.exit(f'{item["source"]}: unexpected result')
         add('private/var/Library/'+Path(item['source']).name, bytes(data), 0o755)
-    xpc = main/'System/Library/xpc'; job = plistlib.dumps(JOB)
-    cache = plistlib.loads((xpc/'launchd.plist').read_bytes()); cache['LaunchDaemons']['/System/Library/LaunchDaemons/'+JOB_NAME] = plistlib.loads(job)
+    xpc = main/'System/Library/xpc'; own = plistlib.dumps(JOB)
+    cache = plistlib.loads((xpc/'launchd.plist').read_bytes()); cache['LaunchDaemons']['/System/Library/LaunchDaemons/'+JOB_NAME] = plistlib.loads(own)
+    for item in MORE_JOBS: cache['LaunchDaemons'][f'/System/Library/LaunchDaemons/{item["Label"]}.plist'] = item
     data = plistlib.dumps(cache, fmt=plistlib.FMT_BINARY, sort_keys=False)
     signature, _ = sign_owner_cache(data, (xpc/'launchd.plist.sig').read_bytes())
     add(f'{NGPU}/xpc/launchd.plist', data, 0o644); add(f'{NGPU}/xpc/launchd.plist.sig', signature, 0o644)
     for name in ('extensions.plist', 'extensions.plist.sig', 'foreground_user_endpoints.plist'):
         add(f'{NGPU}/xpc/{name}', (xpc/name).read_bytes(), 0o644)
-    for name in ('ZetaDash', 'ZetaShellAgent'): add(f'{NGPU}/addons/ZetaShellAgent.bundle/{name}', (userland/name).read_bytes(), 0o755)
-    add(f'{NGPU}/daemons/{JOB_NAME}', job, 0o644)
+    for name in ('ZetaDash', 'ZetaShellAgent', 'zeta-orient', 'display-control'): add(f'{NGPU}/addons/ZetaShellAgent.bundle/{name}', (userland/name).read_bytes(), 0o755)
+    add(f'{NGPU}/daemons/{JOB_NAME}', own, 0o644)
     add(f'{NGPU}/shell/display-control', (userland/'display-control').read_bytes(), 0o755)
     bundle = 'NativeAdrenoMetal.bundle'
     for name in ('NativeAdrenoMetal.clients', 'NativeAdrenoMetal.publish'): add(f'{NGPU}/addons/{name}', (userland/name).read_bytes(), 0o644)

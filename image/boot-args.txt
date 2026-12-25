@@ -14,7 +14,7 @@ offline-legacy-pm=1
 offline-legacy-validate=1
 offline-legacy-transfer=1
 offline-legacy-retire=1
-offline-legacy-unit-scale=2
+offline-legacy-unit-scale=3
 sheng-vsync=90
 zeta-dpu=3
 zeta-qos=1
@@ -49,4 +49,4 @@ bingrade=0x100000c:0x0000000c:0x80000000
 native-exec-env=backboardd:CA_DISABLE_DISPLAY_EDR_SCALING=1,CA_DISABLE_DISPLAY_EDR_FIXUP=1
 zeta-air-probe=1
 launchd_unsecure_cache=1
-zhw=4
+zhw=103

@@ -1,7 +1,8 @@
 # iOS 27 on the Surface Duo 2
 
 This repository builds one thing: **iOS 27.1 (24A94425, the iPhone19,4 version) for the Microsoft Surface Duo 2**, running on an
-XNU kernel built from source. It contains no Apple, Microsoft or Qualcomm files. You bring those; the build checks each one.
+XNU kernel built from source, with the iPhone Duo's Home Screen across both panels
+([how](docs/IPHONE-DUO.md)). It contains no Apple, Microsoft or Qualcomm files. You bring those; the build checks each one.
 
 > **This erases the phone's data.** You need an unlocked bootloader, and a full partition dump to get back to Android.
 > Only the data partition is written. The boot image runs from RAM, so a restart always leaves it.
@@ -10,12 +11,14 @@ XNU kernel built from source. It contains no Apple, Microsoft or Qualcomm files.
 
 | | |
 | --- | --- |
-| Boot, lock screen, Home Screen, both displays, touch | works |
+| Boot, Home Screen in the iPhone Duo's layout, both displays, touch | works; some widgets stay empty |
 | Graphics | Metal through Turnip (Adreno 660); some effects are drawn wrong, and it is slow |
-| Buttons | after `./build.py wake`, while the computer is connected |
-| Battery, Wi-Fi, Bluetooth | drivers are included but switched off, see [hardware ports](docs/HARDWARE-PORTS.md) |
+| Buttons | power works; volume is untested |
+| Folding | not yet: iOS always sees the phone open and held wide |
+| Battery, Wi-Fi, Bluetooth | the drivers start, but are unfinished: no Wi-Fi or Bluetooth connection yet, see [hardware ports](docs/HARDWARE-PORTS.md) |
 | Sound, calls, camera | no |
 | Stability | several system services crash and restart in the background |
+| Passwords and keys | **not protected.** This phone has no Secure Enclave driver, so iOS's keychain is stored unencrypted. Do not use real accounts |
 
 ## What you need
 
@@ -55,14 +58,14 @@ Two folders come from your dump by hand, because their partitions differ in form
 fastboot flash userdata out/userdata.img            # erases the phone's data; about 16 minutes
 ./build.py log                                      # in a second terminal; leave it running
 ./build.py install                                  # about 15 minutes; restarts the phone three times and ends with iOS running
-./build.py wake                                     # a minute later: screen on; buttons and touch work for an hour
 ```
 
-`install` can be interrupted: put the phone back into fastboot and run it again. The screen stays black until `wake`.
+`install` can be interrupted: put the phone back into fastboot and run it again. The screen lights up by itself.
+The first start after `install` takes longest, because iOS installs its own apps then.
+`python3 scripts/zeta-shell.py --capture out/log screen now.png` saves a picture of the phone's screen, and
 `python3 scripts/zeta-userspace-shell.py --capture out/log` opens a root shell inside iOS.
 
-After that, every start is `./build.py log`, `./build.py boot` with the phone in fastboot (hold power and volume down), and
-`./build.py wake`. If the phone does not show up on USB within half a minute, hold power and volume down and start it again.
+After that, every start is `./build.py log` and `./build.py boot` with the phone in fastboot (hold power and volume down). If the phone does not show up on USB within half a minute, hold power and volume down and start it again.
 
 ## How it fits together
 

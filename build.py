@@ -11,7 +11,7 @@
   ./build.py boot              start out/boot.img from RAM; nothing is flashed
   ./build.py log               keep the running phone's USB log open (leave it running in its own terminal)
   ./build.py install           copy out/phone/ to the running phone; needed once
-  ./build.py wake              turn the screen on and connect buttons and touch
+  ./build.py wake              press the power button: turns a dark screen on, and a lit one off
 
 Inputs live in inputs/ (never committed); README.md says where each comes from.
 """
@@ -171,7 +171,7 @@ def ios(args):
         if not (IN/'firmware').is_dir(): print('note: no inputs/firmware, so no battery sensor, Wi-Fi or Bluetooth firmware is included')
         files.prepare(mounts['main'], mounts['system'], IN/'userland', IN/'firmware', OUT/'phone')
         filesystem.build(ROOT/'ios/recipe.tar.xz', images, mounts, work, OUT/'userdata.img', size)
-        fixups.build(ROOT/'ios/fixups.tar.xz', mounts['main'], work, OUT/'text-fixups.bin', pins()['compatibility_table'])
+        fixups.build(ROOT/'ios/text-fixups.xz', OUT/'text-fixups.bin', pins()['compatibility_table'])
     print('out/userdata.img and out/phone are ready')
 
 
@@ -237,6 +237,8 @@ def finish(args):
     run(py, SCRIPTS/'emit-zeta-apfs-prelink.py', '--native', native, '--closure', work/'closure.json', '--vtables', work/'vtables.json',
         '--extra-vtables', work/'extra-vtables.json', '--kdk-extensions', ext, '--xnu-source', xnu, '--storage-source', storage,
         '--crypto-source', crypto, '--output', prelink, log=work/'prelink.log')
+    run(py, SCRIPTS/'patch-appleimage4.py', prelink/'kernel.macho', log=work/'appleimage4.log')
+    run(py, SCRIPTS/'patch-amfi.py', prelink/'kernel.macho', log=work/'amfi.log')
     run(py, SCRIPTS/'patch-zeta-kernel-probe.py', prelink/'kernel.macho', '--output', done, '--stage', 'arm-init',
         '--reset-after', '_load_init_program', '--in', '_bsdinit_task', '--guard-early-faults', '--allow-interrupts',
         '--allow-vm-faults', '--allow-user-exceptions', '--poll-native-usb', '--log-faults', '--fault-guards-only', log=work/'guards.log')
@@ -251,13 +253,12 @@ def device_tree(output):
         seed.write_text(os.urandom(8).hex()+'\n'); seed.chmod(0o600)
     table = need(OUT/'text-fixups.bin', 'run ./build.py ios')
     want = pins()['compatibility_table']
-    if sha(table.read_bytes()) != want: sys.exit('inputs/text-fixups-ios27.bin is not the table this build uses')
-    fixups = [x for line in (ROOT/'image/text-fixups.txt').read_text().split() for x in ('--text-fixup', line)]
+    if sha(table.read_bytes()) != want: sys.exit('out/text-fixups.bin is not the table this build uses, run ./build.py ios')
     run(sys.executable, SCRIPTS/'make-zeta-ios27-adt.py', '--output', output, '--dram-size', '0x200000000',
         '--owned-memory-size', '0x140000000', '--unique-chip-id', seed.read_text().strip(), '--chip-id', '8350',
         '--root-match-volume-uuid', OS_VOLUME_UUID, '--packed-data-ramdisk', '--persistent-data',
         '--trust-cache', '--csr-config', '0x2', '--gpu-firmware', need(IN/'gpu-firmware', 'a660_gmu.bin, a660_sqe.fw, a660_zap.elf'),
-        *fixups, '--ios27-text-fixups', table)
+        '--ios27-text-fixups', table)
     if output.stat().st_size >= ADT_LIMIT: sys.exit('device tree is larger than the firmware reads')
 
 
@@ -332,7 +333,17 @@ def fastboot(serial, *words):
 
 def boot(args):
     if 'surfaceduo2' not in fastboot(args.serial, 'getvar', 'product'): sys.exit('no Surface Duo 2 in fastboot')
-    os.execvp('fastboot', ['fastboot', *(['-s', args.serial] if args.serial else []), 'boot', str(need(OUT/'boot.img', 'run ./build.py image'))])
+    # A start that fails before iOS runs resets itself into fastboot within about 80 seconds (firmware/patches/uefi-zeta.patch): send it again
+    serial = ['-s', args.serial] if args.serial else []; picture = str(need(OUT/'boot.img', 'run ./build.py image'))
+    def waiting():
+        lines = subprocess.run(['fastboot', 'devices'], capture_output=True, text=True).stdout.splitlines()
+        return any(l.split() and (not args.serial or l.split()[0] == args.serial) for l in lines)
+    for turn in range(1, 6):
+        subprocess.run(['fastboot', *serial, 'boot', picture], check=True); sent = time.time(); time.sleep(12)
+        while time.time()-sent < 100 and not waiting(): time.sleep(2)
+        if time.time()-sent >= 100: return print('started')
+        print(f'start {turn} failed after {time.time()-sent:.0f} s, sending it again', flush=True)
+    sys.exit('five starts failed')
 
 
 def log(args):
@@ -365,8 +376,8 @@ def install(args):
         sys.exit('the phone did not return to fastboot; hold power and volume down, then run ./build.py install again')
     if not waiting(): return usb.install(tree, capture)       # iOS is running: only copy what changed
     start('install-1.img'); usb.install(tree, capture, ['/private/var/Library/libobjc-trampolines.dylib']); leave()
-    start('install-2.img'); usb.install(tree, capture); leave()
-    start('boot.img'); print('installed; give iOS a minute, then run ./build.py wake')
+    start('install-2.img'); usb.install(tree, capture); usb.settle(capture); leave()
+    start('boot.img'); print('installed; iOS now sets itself up, which takes a few minutes this one time')
 def wake(args): usb.wake(need(OUT/'log', 'run ./build.py log in another terminal'))
 
 

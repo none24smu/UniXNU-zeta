@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Everything done to a running phone over its USB log port. The log reader (scripts/capture-usb-log.py) must be running."""
-import base64, importlib.util, json, sys, time
+import base64, importlib.util, json, plistlib, sys, time
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]/'scripts'
-HELPER = '/private/var/ngpu/shell/display-control'
 
 
 def module(name):
@@ -48,11 +47,27 @@ def install(tree, capture, only=None):
         info = shell.stat(remote)
         if not info or info['uid'] != '0' or int(info['mode'], 8) & 0o777 != int(item['mode'], 8): sys.exit(f'{remote}: wrong mode {info}')
         left -= len(data); print(f'{action} {remote} ({len(data)} bytes, {time.time()-start:.0f} s), {left >> 20} MiB left', flush=True)
+    if shell.run('sync', quiet=True, timeout=30)[0]: sys.exit('the phone did not write its files to storage')
 
 
-def wake(capture, seconds=3600):
-    """Start the bridge that feeds the buttons and touch to iOS, then press power."""
-    session = module('zeta-userspace-shell').Session(capture)
-    log = '/private/var/ngpu/shell/input-bridge.log'
-    session.execute(f'({HELPER} input-bridge-native {seconds} > {log} 2>&1 &)'); time.sleep(6); session.execute(f'cat {log}')
+def settle(capture):
+    """The settings and leftovers of the data store that decide what the Home Screen looks like. Done once, before iOS's first full start."""
+    shell = module('zeta-shell').Shell(capture, 15); home = '/private/var/mobile/Library'
+    remote = f'{home}/Preferences/com.apple.springboard.plist'; there = shell.stat(remote)
+    settings = plistlib.loads(shell.get(remote)) if there else {}
+    # the search button of the iPhone Duo's side column; and a screen that stays on while the phone has no working power button
+    settings.update(SBHomeScreenShowsSearchButton=True, SBDontLockEver=True, SBDontDimOrLockOnAC=True, SBDisableAutoDim=True)
+    shell.put(plistlib.dumps(settings, fmt=plistlib.FMT_BINARY), remote)
+    if not there: shell.run(f'chown {remote} 501 501', quiet=True); shell.run(f'chmod {remote} 0600', quiet=True)
+    if plistlib.loads(shell.get(remote)) != settings: sys.exit(f'{remote}: did not read back')
+    # Without the migrator's mark iOS installs its own apps, which wait in staged_system_apps. The other three were made under another
+    # device identity: what kind of device this is, and where the icons are. iOS makes them again for an iPhone Duo.
+    for old in (f'{home}/Preferences/com.apple.migration.plist', f'{home}/SpringBoard/IconState.plist', f'{home}/SpringBoard/DesiredIconState.plist',
+                '/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist'):
+        if shell.stat(old) is not None and (shell.run(f'rm {old}', quiet=True)[0] or shell.stat(old) is not None): sys.exit(f'could not remove {old}')
+    if shell.run('sync', quiet=True, timeout=30)[0]: sys.exit('the phone did not write its files to storage')
+
+
+def wake(capture):
+    """Press the power button: it turns a dark screen on and a lit one off."""
     module('zeta-shell').Shell(capture, 15).run('power')

@@ -6,6 +6,7 @@
   zeta-shell.py get /private/var/x.plist x.plist     copy a file from the phone
   zeta-shell.py put x.plist /private/var/x.plist     copy a file to the phone (owner and mode are kept if it exists)
   zeta-shell.py plist /private/var/mobile/Library/Preferences/com.apple.springboard.plist
+  zeta-shell.py screen now.png                       a picture of the phone's screen
   zeta-shell.py plist-set <path> <key> <json value>  change one top-level key of a plist in place
 
 capture-usb-log.py holds the port exclusively, so commands go through its send file: the newest capture directory under
@@ -18,9 +19,12 @@ import fcntl
 import json
 import os
 import plistlib
+import re
 import shlex
+import struct
 import sys
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,6 +112,10 @@ class Shell:
 
     def put(self, data, remote):
         before = self.stat(remote)
+        if before and before['size'] > len(data):   # writing never shortens a file: its old end would stay behind the new data
+            status, lines = self.run(f'rm {remote}', quiet=True)
+            if status:
+                raise SystemExit(f'put {remote}: ' + ' '.join(lines))
         for offset in range(0, max(len(data), 1), 2048):
             chunk = base64.b64encode(data[offset:offset + 2048]).decode()
             status, lines = self.run(f'put {remote} {offset} {chunk}', quiet=True)
@@ -120,6 +128,42 @@ class Shell:
         if not after or after['size'] != len(data):
             raise SystemExit(f'put {remote}: size on the phone is {after and after["size"]}, expected {len(data)}')
         return after
+
+
+    def screen(self):
+        """(width, height, RGB bytes) of the screen now, at half its size and in 256 colours."""
+        position = self.log.stat().st_size
+        status, _ = self.run('screen', quiet=True)
+        if status:
+            raise SystemExit('this kernel takes no pictures')
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            time.sleep(.5)
+            with self.log.open('rb') as log:
+                log.seek(position)
+                data = log.read().replace(b'\0', b'')
+            begin = re.search(rb'zsnap (\d+) begin (\d+) (\d+) (\d+)', data)
+            if not begin or not re.search(rb'zsnap %s end' % begin[1], data[begin.end():]):
+                continue
+            width, height, length = map(int, begin.groups()[1:])
+            runs, arrived = bytearray(length), 0
+            for part in re.finditer(rb'zsnap %s (\d+) ([0-9a-f]+)' % begin[1], data[begin.end():]):
+                chunk = bytes.fromhex(part[2].decode())
+                runs[int(part[1]):int(part[1]) + len(chunk)] = chunk
+                arrived += len(chunk)
+            if arrived != length:
+                raise SystemExit(f'only {arrived} of {length} bytes of the picture arrived, try again')
+            pixels = b''.join(bytes([v]) * n for n, v in zip(runs[::2], runs[1::2]))
+            colour = [bytes([(v >> 5) * 255 // 7, (v >> 2 & 7) * 255 // 7, (v & 3) * 85]) for v in range(256)]
+            return width, height, b''.join(colour[v] for v in pixels)
+        raise SystemExit('no picture arrived')
+
+
+def png(width, height, rgb):
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    rows = b''.join(b'\0' + rgb[3 * width * y:3 * width * (y + 1)] for y in range(height))
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
 
 
 def show_plist(data):
@@ -139,6 +183,10 @@ def dispatch(shell, words):
     if command == 'put' and len(words) == 3:
         after = shell.put(Path(words[1]).read_bytes(), words[2])
         print(f'{words[2]}: {after}')
+        return 0
+    if command == 'screen' and len(words) == 2:
+        Path(words[1]).write_bytes(png(*shell.screen()))
+        print(f'the screen -> {words[1]}')
         return 0
     if command == 'plist' and len(words) == 2:
         show_plist(shell.get(words[1]))

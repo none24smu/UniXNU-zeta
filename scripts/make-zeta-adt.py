@@ -74,6 +74,116 @@ PRODUCT = [
     ('app-macho-architecture', b'arm64e\0'),
 ]
 
+# What Apple's own iPhone Duo tree (DeviceTree.v68ap, 24A94425) says about the product. iOS recognises the model by product-id; every
+# "is this an iPhone Duo" question is answered by it. Chips and radios this phone does not have are left out.
+u32 = lambda value: struct.pack('<I', value)
+DUO_PRODUCT = [
+    ('RF-exposure-separation-distance', u32(5)),
+    ('activation-protocol-version', u32(2)),
+    ('allow-32bit-apps', u32(1)),
+    ('assistant', u32(1)),
+    ('bluetooth-le', u32(1)),
+    ('bluetooth-lea2', u32(1)),
+    ('builtin-mics', u32(4)),
+    ('camera-button-location', bytes.fromhex('74c60b00d221110069400b00d09b02001027000001000000')),
+    ('car-integration', u32(1)),
+    ('carplay-2', u32(1)),
+    ('chrome-identifier', b'com.apple.dt.devicekit.chrome.phone15\x00'),
+    ('collision-sos', b''),
+    ('compatible-app-variant', b'0\x00'),
+    ('device-color-policy', u32(0)),
+    ('device-perf-memory-class', u32(12)),
+    ('dictation', u32(1)),
+    ('display-corner-radius', bytes.fromhex('3b00000001000000')),
+    ('display-mirroring', u32(1)),
+    ('display-workgroup-interval', u32(1)),
+    ('ephemeral-data-mode', u32(0)),
+    ('external-hdr', b''),
+    ('fdr-product-type', b'iPhone19,4\x00'),
+    ('find-my', u32(1)),
+    ('framebuffer-identifier', b'1C896A2B-F0D7-405C-8D0F-66E4B80AD044\x00'),
+    ('front-cam-offset-from-center', bytes.fromhex('c5050100ad1c000075150000e803000000000000')),
+    ('front-cam-rotation-isp', u32(180)),
+    ('graphics-featureset-class', b'APPLE11\x00'),
+    ('graphics-featureset-fallbacks', b'APPLE10:APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0\x00'),
+    ('hearingaid-audio-equalization', u32(1)),
+    ('hearingaid-low-energy-audio', u32(1)),
+    ('hid-workgroup-interval', u32(1)),
+    ('hme-in-arkit', u32(1)),
+    ('hme-refresh-rate', u32(85)),
+    ('iap2-protocol-supported', u32(1)),
+    ('island-notch-location', u32(144)),
+    ('itunes-min-ver', u32(721408)),
+    ('large-format-phone', u32(1)),
+    ('location-reminders', u32(1)),
+    ('lockdown-certtype', u32(1)),
+    ('mobiledevice-min-ver', b'1853\x00'),
+    ('offline-dictation', u32(1)),
+    ('oled-display', u32(1)),
+    ('personal-hotspot', u32(1)),
+    ('product-id', bytes.fromhex('ab9bcb06823dfb24f5f48b41b5a7c41c0ef162b5')),
+    ('ptp-large-files', u32(1)),
+    ('rear-cam-offset-from-center', bytes.fromhex('b7a10000365400005b0b0000e803000000000000')),
+    ('sandman-support', u32(1)),
+    ('side-button-location', bytes.fromhex('74c60b00d22111001eb5040056d902001027000001000000')),
+    ('siri-gesture', u32(1)),
+    ('supports-avatars', b''),
+    ('supports-burnin-mitigation', u32(1)),
+    ('supports-camera-button', u32(1)),
+    ('supports-gray-dimming', b''),
+    ('supports-maps-optical-heading', b''),
+    ('supports-personal-translator', u32(1)),
+    ('thin-bezel', u32(1)),
+    ('udid-version', u32(2)),
+    ('ui-background-quality', u32(100)),
+    ('ui-pip', u32(1)),
+    ('ui-weather-quality', u32(100)),
+    ('unique-model', b'V68AP\x00'),
+    ('volume-down-button-location', bytes.fromhex('74c60b00d2211100e6ce040000a901001027000000000000')),
+    ('volume-up-button-location', bytes.fromhex('74c60b00d22111003ec4020000a901001027000000000000')),
+    ('watch-companion', u32(1)),
+]
+# An iPhone Duo has two built-in screens: display 0 is the outer one, exactly as Apple describes it. This phone has none, so the driver
+# (package/NativeLegacyDisplay.cpp) offers one that is never lit.
+DUO_OUTER_DISPLAY = [
+    ('camera-button-location', bytes.fromhex('74c60b00d221110069400b00d09b02001027000001000000')),
+    ('chrome-identifier', b'com.apple.dt.devicekit.chrome.phone15\x00'),
+    ('display-corner-radius', bytes.fromhex('0000a0400000a04000006c4200006c42')),
+    ('display-rotation', u32(0)),
+    ('display-scale', u32(3)),
+    ('framebuffer-identifier', b'1C896A2B-F0D7-405C-8D0F-66E4B80AD044\x00'),
+    ('front-cam-offset-from-center', bytes.fromhex('66bc000010770000560e0000e803000000000000')),
+    ('has-prox', u32(1)),
+    ('rear-cam-offset-from-center', bytes.fromhex('51aa0000c41f0000821e0000e803000000000000')),
+    ('side-button-location', bytes.fromhex('74c60b00d22111001eb5040056d902001027000001000000')),
+    ('special-region-0-corner-curve', b'circular\x00'),
+    ('special-region-0-frame', bytes.fromhex('00e095440000b0420000de420000de42')),
+    ('special-region-0-type', b'Jindo\x00'),
+    ('special-regions-count', u32(1)),
+    ('surface-type', u32(1)),
+    ('volume-down-button-location', bytes.fromhex('74c60b00d2211100e6ce040000a901001027000000000000')),
+    ('volume-up-button-location', bytes.fromhex('74c60b00d22111003ec4020000a901001027000000000000')),
+]
+# Display 1 is the inner one: this phone's two panels, with no camera inside the picture (it is in the bezel) and the hinge as the fold.
+DUO_INNER_DISPLAY = [
+    ('camera-button-location', bytes.fromhex('8409180034e810008c220b00d09b02001027000001000000')),
+    ('chrome-identifier', b'com.apple.dt.devicekit.chrome.phone14\x00'),
+    ('display-corner-radius', bytes.fromhex('00005c4200005c4200005c4200005c42')),
+    ('display-rotation', u32(270)),
+    ('display-scale', u32(3)),
+    ('framebuffer-identifier', b'BF0DC480-5EE2-4EC1-B02B-C75E94759832\x00'),
+    ('front-cam-offset-from-center', bytes.fromhex('a617010066bc0000560e0000e803000000000000')),
+    ('has-prox', u32(0)),
+    ('rear-cam-offset-from-center', bytes.fromhex('58c0000051aa0000da070000e803000000000000')),
+    ('side-button-location', bytes.fromhex('8409180034e810004197040056d902001027000001000000')),
+    ('special-region-0-frame', struct.pack('<4f', 0, 1377, 1892, 0)),
+    ('special-region-0-type', b'Fold\0'),
+    ('special-regions-count', u32(1)),
+    ('surface-type', u32(2)),
+    ('volume-down-button-location', bytes.fromhex('8409180034e8100012b2040000a901001027000000000000')),
+    ('volume-up-button-location', bytes.fromhex('8409180034e810006aa7020000a901001027000000000000')),
+]
+
 
 def identity_values(profile):
     """Product identity only; Qualcomm hardware nodes are built separately.
@@ -97,6 +207,7 @@ def identity_values(profile):
         ('sub-product-type', b'iPhone19,4\0'),
         ('partition-style', b'iOS\0'),
         ('app-macho-architecture', b'arm64e.x1\0'),
+        *DUO_PRODUCT,
     ]
 # Apple's names are volup|voldown|hold|ringeren; zeta has no ring/action switch.
 BUTTON_NAMES = b'volup\0voldown\0hold\0'
@@ -291,7 +402,7 @@ def main(argv=None, *, default_identity='iPhone18,2'):
         from zeta_text_fixups import parse_table
         try:
             ios27_text_fixups = args.ios27_text_fixups.read_bytes()
-            parse_table(ios27_text_fixups)
+            if ios27_text_fixups[:4] != b'ZTFX': parse_table(ios27_text_fixups)   # the compact table: the kernel checks it
         except (OSError, ValueError, UnicodeError) as error:
             parser.error('--ios27-text-fixups: ' + str(error))
     check_board_tree()
@@ -316,7 +427,8 @@ def main(argv=None, *, default_identity='iPhone18,2'):
         ('model', identity_model),
         ('target-type', identity_target),
         *([('target-sub-type', b'V68AP\0')] if args.identity_profile == 'iPhone19,4' else []),
-        ('compatible', BOARD_COMPATIBLE),
+        # hw.model and hw.target are the first name here (V68AP); CoreMotion and others choose the iPhone Duo's settings by it.
+        ('compatible', (b'V68AP\0iPhone19,4\0' if args.identity_profile == 'iPhone19,4' else b'') + BOARD_COMPATIBLE),
         ('#address-cells', struct.pack('<I', 2)),
         ('#size-cells', struct.pack('<I', 2)),
     ], [
@@ -381,7 +493,8 @@ def main(argv=None, *, default_identity='iPhone18,2'):
         node('buttons', [('compatible', b'buttons\0'), ('device_type', b'buttons\0'), ('button-names', BUTTON_NAMES),
                          ('home-button-type', struct.pack('<I', HOME_BUTTON_TYPE))]),
         # The original AppleImage4 panics without a product node.
-        node('product', [*identity_product, ('model', BOARD_MODEL)]),
+        node('product', [*identity_product, ('model', BOARD_MODEL)],
+             [node('display%d' % n, display + [('display-index', u32(n))]) for n, display in enumerate((DUO_OUTER_DISPLAY, DUO_INNER_DISPLAY))] if args.identity_profile == 'iPhone19,4' else []),
         node('arm-io', [('device_type', b'arm-io\0'),
                         ('#address-cells', struct.pack('<I', 2)),
                         ('#size-cells', struct.pack('<I', 2)),

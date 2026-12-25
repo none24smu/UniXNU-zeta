@@ -133,7 +133,12 @@ struct Display {
     uint64_t gpuBegun;
     bool gpuBypass;
 };
+// iOS finds an iPhone Duo by its two built-in screens. The inner one is this phone's two panels. The outer one is only described and
+// never lit: it accepts pictures of 1398x2034, reports them as shown and draws nothing. iOS tells the two apart by IOMFBUUID.
 Display gDisplays[2];
+Display &gInner = gDisplays[0], &gOuter = gDisplays[1];
+constexpr uint32_t kOuterWidth = 1398, kOuterHeight = 2034, kOuterRowBytes = 1408 * 4;
+constexpr const char kInnerUUID[] = "BF0DC480-5EE2-4EC1-B02B-C75E94759832", kOuterUUID[] = "1C896A2B-F0D7-405C-8D0F-66E4B80AD044";
 // Where a present's time goes (sheng's native_legacy_copy_timing_observed, split): mapping the surface, waiting for the
 // scanout, the copy, and the gap since the previous present. Counter ticks, summed per 15 s watch and then cleared.
 // zeta-copy=1 adds the rows each path copied (aperture, surface map) and the first row a present fell back at.
@@ -488,7 +493,7 @@ void dpuHealth(bool force) {
 // second pixel of every second row as RGB332, run-length coded per row (count, value), sent as hex lines
 // "zsnap <id> <offset> <hex>" at 24 KiB per watch tick so the 32 KiB USB log ring never overflows.
 extern "C" volatile uint64_t unixnu_dwc3_dropped __attribute__((weak_import));
-struct Snap {uint8_t *data; size_t length, capacity, sent; unsigned id, taken;};
+struct Snap {uint8_t *data; size_t length, capacity, sent; unsigned id, taken; bool wanted;};
 Snap gSnap;
 void snapTake(Display &display) {
     if (!display.mapping || !display.width || !display.height) return;
@@ -580,6 +585,7 @@ void dpuWatchFired(OSObject *, IOTimerEventSource *timer) {
         scanoutSample(when, gDisplays[0]);
     }
     if (gSnap.length) snapSend();
+    else if (gSnap.wanted) {gSnap.wanted = false; snapTake(gInner);}
     else if (gSnap.taken < bootArg("zeta-snap") && gDpu.ticks >= 300 && !((gDpu.ticks - 300) % 60)) snapTake(gDisplays[0]);
     // The refresh frame, only when no present sent one in the last 400 ms (presents run on this work loop).
     if (gDpu.mode == 3 && mach_absolute_time() - gDpu.lastStart > 400 * 19200) dpuKick();
@@ -773,6 +779,11 @@ void kickOnce(IOService *self, Display *display) {
     }
     if (!request) return;
     if (!isValidated(display, request)) return stall(display, request, "not validated");
+    if (display == &gOuter) {
+        display->transferred = true;
+        if (display->presented++ < 2) IOLog("zeta-display: outer screen picture %u\n", display->presented);
+        return finishTransfer(self, display, request);
+    }
     OSObject *surface = field<OSObject *>(request, kRequestSurfaces);
     auto destination = reinterpret_cast<unsigned char *>(display->mapping->getVirtualAddress());
     const uint32_t width = display->width, height = display->height;
@@ -1128,6 +1139,17 @@ bool unitScalePolicy(const PE_Video &video) {
 bool dStartHardware(IOService *self) {
     Display *display = displayFor(self);
     if (!display || bootArg("offline-legacy-gop") != 1) return false;
+    self->setProperty("IOMFBUUID", display == &gOuter ? kOuterUUID : kInnerUUID);
+    self->setProperty("primary", display == &gOuter ? 0 : 1, 32);
+    if (display == &gOuter) {
+        if (!gInner.mapping) return false;
+        gInner.mapping->retain();       // only marks the screen as present, never written
+        display->mapping = gInner.mapping;
+        setField<uint32_t>(self, kWidth, display->width = kOuterWidth);
+        setField<uint32_t>(self, kHeight, display->height = kOuterHeight);
+        display->rowBytes = kOuterRowBytes;
+        return display->primary = true;
+    }
     PE_Video video = {};
     IOService *provider = self->getProvider();
     if (!provider || PE_current_console(&video) || (spanVideo(video), false) || !video.v_baseAddr || !video.v_width ||
@@ -1332,6 +1354,27 @@ IOService *allocateDisplay(Display *slot) {
     return display;
 }
 }  // namespace
+// The command shell's "screen": one picture, taken and sent as above.
+extern "C" void zeta_screen_picture(void) {gSnap.wanted = true;}
+namespace {
+// The outer screen's node next to the inner one's, and the same original framebuffer class on it.
+void startOuter(IOService *parent, IORegistryEntry *tree) {
+    IOPlatformDevice *nub = new IOPlatformDevice;
+    const char type[] = "display-subsystem";
+    OSData *data = OSData::withBytes(type, sizeof(type));
+    bool started = false;
+    if (nub && data && nub->init()) {
+        nub->setName("OuterFramebuffer");
+        if (nub->attach(parent) && nub->start(parent) && nub->setProperty("device_type", data)) {
+            nub->setName("outer-display", gIODTPlane);
+            IOService *display = nub->attachToParent(tree, gIODTPlane) ? allocateDisplay(&gOuter) : nullptr;
+            started = display && display->init() && display->attach(nub) && display->start(nub);
+        }
+    }
+    OSSafeReleaseNULL(data);
+    IOLog("zeta-display: outer screen started %d\n", started);
+}
+}  // namespace
 
 // bsd_autoconf, after IOBSD is published (UniXNU offline-legacy-start): the IOSurface root matches the genuine
 // resource, then the GOP nub and the original framebuffer with its overrides start under /arm-io.
@@ -1414,6 +1457,7 @@ void native_legacy_display_late_probe(void) {
         IOLog("zeta-display: GPU hand-off presenter %d\n", gHandoff != nullptr);
     }
     if (started) {
+        startOuter(parent, tree);
         OSSafeReleaseNULL(tree);
         OSSafeReleaseNULL(ranges);
         OSSafeReleaseNULL(memory);

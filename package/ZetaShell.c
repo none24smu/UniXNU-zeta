@@ -74,6 +74,7 @@ extern int zeta_hid_power_key(void) __attribute__((weak_import));
 extern int zeta_adsp_shell(int argc, char **argv) __attribute__((weak_import));   /* ZetaAdsp.c */
 extern int zeta_hardware_shell(int argc, char **argv) __attribute__((weak_import)); /* ZetaHardware.c */
 extern void zeta_hardware_start(void) __attribute__((weak_import));
+extern void zeta_screen_picture(void) __attribute__((weak_import));   // NativeLegacyDisplay.cpp
 extern int zeta_shell_ioreg(const char *root, unsigned depth) __attribute__((weak_import));
 extern int zeta_shell_props(const char *name, unsigned index) __attribute__((weak_import));
 // UniXNU ArmCpu (patches/drivers/ArmCpu-12377-smp-start.patch).
@@ -440,6 +441,32 @@ static int mmio_write(const char *address_text, const char *value_text) {
 // (msm-5.4 spmi-pmic-arb.c): the APID map at core 0xc440000+0x900+4n holds each PPID in bits 8..19; the channel at observer
 // 0xe600000+0x80*apid takes CMD (EXT_READL 1 <<27 | address low byte <<4 | bytes-1), sets STATUS bit 0 when done (1 fail,
 // 2 denied, 3 dropped) and returns RDATA0/1 at 0x18/0x1c.
+int zeta_spmi_get(unsigned sid, unsigned address, unsigned count, uint8_t *bytes) {
+    const unsigned ppid = sid << 8 | address >> 8;
+    struct io_window window;
+    volatile uint32_t *const map = io_open(&window, 0xc440900, 0x800);
+    if (!map) return ENOMEM;
+    int apid = -1;
+    for (unsigned n = 0; n < 0x200 && apid < 0; ++n) {
+        const uint32_t entry = map[n];
+        if (entry && ((entry >> 8) & 0xfff) == ppid) apid = (int)n;
+    }
+    io_close(&window);
+    if (apid < 0) return ENODEV;
+    volatile uint32_t *const channel = io_open(&window, 0xe600000 + 0x80 * (unsigned)apid, 0x20);
+    if (!channel) return ENOMEM;
+    channel[0] = 1U << 27 | (address & 0xff) << 4 | (count - 1);
+    __asm__ volatile("dsb sy" ::: "memory");
+    uint32_t status = 0;
+    const uint64_t deadline = mach_absolute_time() + 19200 * 10; // 10 ms
+    while (!((status = channel[2]) & 1) && mach_absolute_time() < deadline) {}
+    const uint32_t data[2] = {channel[6], channel[7]};
+    io_close(&window);
+    if ((status & 0xf) != 1) return EIO;
+    for (unsigned i = 0; i < count; ++i) bytes[i] = (uint8_t)(data[i / 4] >> (8 * (i % 4)));
+    return 0;
+}
+
 static int spmi_read(const char *sid_text, const char *address_text, const char *count_text) {
     int ok1, ok2, ok3 = 1;
     const unsigned sid = (unsigned)number(sid_text, &ok1), address = (unsigned)number(address_text, &ok2);
@@ -448,32 +475,13 @@ static int spmi_read(const char *sid_text, const char *address_text, const char 
         zeta_shell_line("usage: spmi <sid 0..15> <address> [bytes 1..8]");
         return EINVAL;
     }
-    const unsigned ppid = sid << 8 | address >> 8;
-    struct io_window window;
-    volatile uint32_t *const map = io_open(&window, 0xc440900, 0x800);
-    if (!map) {zeta_shell_line("map failed"); return ENOMEM;}
-    int apid = -1;
-    for (unsigned n = 0; n < 0x200 && apid < 0; ++n) {
-        const uint32_t entry = map[n];
-        if (entry && ((entry >> 8) & 0xfff) == ppid) apid = (int)n;
-    }
-    io_close(&window);
-    if (apid < 0) {zeta_shell_line("no APID for sid %u peripheral %#x", sid, address >> 8); return ENODEV;}
-    volatile uint32_t *const channel = io_open(&window, 0xe600000 + 0x80 * (unsigned)apid, 0x20);
-    if (!channel) {zeta_shell_line("map failed"); return ENOMEM;}
-    channel[0] = 1U << 27 | (address & 0xff) << 4 | (count - 1);
-    __asm__ volatile("dsb sy" ::: "memory");
-    uint32_t status = 0;
-    const uint64_t deadline = mach_absolute_time() + 19200 * 10; // 10 ms
-    while (!((status = channel[2]) & 1) && mach_absolute_time() < deadline) {}
-    const uint32_t data0 = channel[6], data1 = channel[7];
-    io_close(&window);
-    if ((status & 0xf) != 1) {zeta_shell_line("sid %u %#x: apid %d status %#x", sid, address, apid, status); return EIO;}
+    uint8_t bytes[8];
+    const int error = zeta_spmi_get(sid, address, count, bytes);
+    if (error) {zeta_shell_line("sid %u %#x: error %d", sid, address, error); return error;}
     char text[40];
     int used = 0;
-    for (unsigned i = 0; i < count; ++i)
-        used += snprintf(text + used, sizeof text - (size_t)used, " %02x", (i < 4 ? data0 >> (8 * i) : data1 >> (8 * (i - 4))) & 0xff);
-    zeta_shell_line("sid %u %#06x apid %d:%s", sid, address, apid, text);
+    for (unsigned i = 0; i < count; ++i) used += snprintf(text + used, sizeof text - (size_t)used, " %02x", bytes[i]);
+    zeta_shell_line("sid %u %#06x:%s", sid, address, text);
     return 0;
 }
 
@@ -595,6 +603,11 @@ static int isa(void) {
     return 0;
 }
 
+extern int zeta_usb_shell(int, char **) __attribute__((weak_import)); // ZetaUsbLink.c
+extern void zeta_usb_link_start(void) __attribute__((weak_import));
+extern void zeta_watchdog_start(void);                                  // ZetaWatchdog.c
+// vfs_syscalls.c: writes every volume's changes out, waiting at most 5 s
+extern int sync_internal(void);
 static void reboot_to_bootloader(void) {
     // PSCI SYSTEM_RESET; the firmware set the bootloader reason before handoff (as the console's ZETA:REBOOT-BOOTLOADER).
     register uint64_t x0 __asm__("x0") = 0x84000009;
@@ -623,12 +636,16 @@ static void help(void) {
         "smc <fid> [x1 x2 x3]       one firmware/hypervisor call (hvc! exists but resets the Duo 2)",
         "adsp [1..9|keep|stop|status] ADSP bring-up + battery manager (firmware in /private/var/tmp/)",
         "hw                         what ZetaHardware started at boot (zeta-adsp=1, hakiospcie_wifi=24, vbt=)",
+        "usb [again|phy]            the USB link's registers | detach and attach | with the PHY's reset (ZetaUsbLink.c)",
+        "deadman <seconds>          return to the bootloader when USB is lost for that long (0 = off)",
+        "sleep <ms>                 wait, for commands sent together",
         "cpu off|on <1..7>          power a core down or back up",
         "smp [1..7]                 start one queued core | counts",
         "on <n> <command>           run a command on core n | regs: this core's timer registers",
         "isa                        guest CPU identification registers (read-only; on <n> isa)",
         "power                     queue a short virtual power-key press (lock/wake)",
-        "uptime | echo <text> | reboot (to the bootloader)",
+        "screen                     a picture of the screen, in the log (scripts/zeta-shell.py screen FILE.png)",
+        "uptime | echo <text> | sync (files to storage) | reboot (to the bootloader)",
     };
     for (unsigned i = 0; i < sizeof lines / sizeof lines[0]; ++i) zeta_shell_line("%s", lines[i]);
 }
@@ -656,6 +673,7 @@ static int run(char *text) {
         if(status){zeta_shell_line(status==-2?"power key already queued":"power-key HID service unavailable");return status==-2?EBUSY:ENODEV;}
         zeta_shell_line("short power-key press queued; release follows after 100 ms");return 0;
     }
+    if (!strcmp(c, "screen")) {if (!zeta_screen_picture) return ENOTSUP; zeta_screen_picture(); return 0;}
     if (!strcmp(c, "ps")) return ps();
     if (!strcmp(c, "kill") && argc >= 2) {
         const int pid = (int)number(argv[1], &ok);
@@ -718,12 +736,18 @@ static int run(char *text) {
         if (!zeta_adsp_shell) {zeta_shell_line("adsp: ZetaAdsp is not in this kernel"); return ENOTSUP;}
         return zeta_adsp_shell(argc, argv);
     }
+    if (!strcmp(c, "usb") || !strcmp(c, "deadman")) {
+        if (!zeta_usb_shell) {zeta_shell_line("ZetaUsbLink is not in this kernel"); return ENOTSUP;}
+        return zeta_usb_shell(argc, argv);
+    }
+    if (!strcmp(c, "sleep") && argc >= 2) {IOSleep((unsigned)number(argv[1], &ok)); return 0;}
     if (!strcmp(c, "cpu") && argc >= 3) return cpu_command(argv[1], argv[2]);
     if (!strcmp(c, "on") && argc >= 3) return on_cpu(argc, argv);
     if (!strcmp(c, "smp")) return smp_command(argc, argv);
     if (!strcmp(c, "regs")) return regs();
     if (!strcmp(c, "isa")) return isa();
-    if (!strcmp(c, "reboot")) {zeta_shell_line("returning to the bootloader"); IOSleep(200); reboot_to_bootloader(); return EIO;}
+    if (!strcmp(c, "sync")) {sync_internal(); return 0;}
+    if (!strcmp(c, "reboot")) {zeta_shell_line("returning to the bootloader"); sync_internal(); IOSleep(200); reboot_to_bootloader(); return EIO;}
     zeta_shell_line("unknown command or missing arguments: %s (try help)", c);
     return EINVAL;
 }
@@ -787,6 +811,8 @@ static void wdog_pet_thread(void *parameter, wait_result_t result) {
 }
 
 void zeta_shell_start(void) {
+    zeta_watchdog_start();
+    if (zeta_usb_link_start) zeta_usb_link_start(); // before the DSP, which takes the USB-C port over
     if (zeta_hardware_start) zeta_hardware_start(); // ADSP/battery and Wi-Fi by boot-arg, once the Data volume is up
     unsigned pet = 0;
     if (PE_parse_boot_argn("zeta-wdog-pet", &pet, sizeof pet) && pet) {

@@ -1,0 +1,38 @@
+diff --git a/bsd/kern/stackshot.c b/bsd/kern/stackshot.c
+index b93f3a5..4c000c1 100644
+--- a/bsd/kern/stackshot.c
++++ b/bsd/kern/stackshot.c
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include <libkern/libkern.h>
++#include <kern/startup.h>
+ #include <libkern/coreanalytics/coreanalytics.h>
+ #include <mach/mach_types.h>
+ #include <sys/errno.h>
+@@ -498,6 +499,11 @@ stackshot_kern_return_to_bsd_error(kern_return_t kr)
+ 	}
+ }
+ 
++/* A stackshot stops every core in the debugger trap, and the Surface Duo 2 does not come back from it: the phone resets some
++ * 20 s later. osanalyticshelper asks for one whenever a daemon crashes or quits early. zeta-stackshot=1 allows them. */
++static TUNABLE(bool, stackshot_allowed, "zeta-stackshot", false);
++static uint32_t stackshot_refused;
++
+ /*
+  * stack_snapshot_with_config:	Obtains a coherent set of stack traces for specified threads on the sysem,
+  *				tracing both kernel and user stacks where available. Allocates a buffer from the
+@@ -528,6 +534,13 @@ stack_snapshot_with_config(struct proc *p, struct stack_snapshot_with_config_arg
+ 	enum stackshot_progress progress = STACKSHOT_NOT_ROOT;
+ 	bool has_entitlement = true;
+ 
++	if (!stackshot_allowed) {
++		if (os_atomic_inc(&stackshot_refused, relaxed) <= 8) {
++			printf("stackshot: refused for %s\n", p->p_comm);
++		}
++		return ENOTSUP;
++	}
++
+ 	if ((error = suser(kauth_cred_get(), &p->p_acflag))) {
+ 		goto err;
+ 	}

@@ -88,13 +88,25 @@ def compile_(args):
     def find(name):
         runs = json.loads(gh('run', 'list', '-R', repo, '-w', f'{name}.yml', '-c', head, '--json', 'databaseId,status,conclusion'))
         return next((str(r['databaseId']) for r in runs if r['status'] != 'completed' or r['conclusion'] == 'success'), None)
-    found = {n: find(n) for n in ('kernel', 'userland')}
-    for name in [n for n in found if not found[n]]:
-        gh('workflow', 'run', f'{name}.yml', '-R', repo, '-r', args.ref)
-        while not found[name]: time.sleep(5); found[name] = find(name)
-    for name, ident in found.items():
-        print(f'{name}: https://github.com/{repo}/actions/runs/{ident}', flush=True)
-    for ident in found.values(): run('gh', 'run', 'watch', ident, '-R', repo, '--exit-status', '--interval', 60)
+    def start(name):
+        gh('workflow', 'run', f'{name}.yml', '-R', repo, '-r', args.ref); time.sleep(10)
+        while not (ident := find(name)): time.sleep(5)
+        return ident
+    found = {}
+    for name in ('kernel', 'userland'):
+        found[name] = find(name) or start(name); print(f'{name}: https://github.com/{repo}/actions/runs/{found[name]}', flush=True)
+    tries = dict.fromkeys(found, 1); waiting = set(found)
+    while waiting:
+        for name in sorted(waiting):
+            state = json.loads(gh('api', f'repos/{repo}/actions/runs/{found[name]}/jobs'))['jobs']
+            if not state or any(j['status'] != 'completed' for j in state): continue
+            if all(j['conclusion'] == 'success' for j in state): waiting.remove(name); print(f'{name}: done', flush=True)
+            elif any(j['steps'] and j['conclusion'] != 'success' for j in state): sys.exit(f'{name}: the build failed, see the link above')
+            elif tries[name] == 8: sys.exit(f'{name}: GitHub has no free Mac at the moment, try again later')
+            else:       # no job ever started: GitHub gives up after 15 minutes without a free Mac
+                tries[name] += 1; found[name] = start(name)
+                print(f'{name}: GitHub had no free Mac, trying again: https://github.com/{repo}/actions/runs/{found[name]}', flush=True)
+        if waiting: time.sleep(60)
     with tempfile.TemporaryDirectory(dir=IN) as scratch:
         work = Path(scratch); gh('run', 'download', found['kernel'], '-R', repo, '-n', 'kernel', '-D', work/'kernel')
         for name in ('gpu-userland', 'shell'): gh('run', 'download', found['userland'], '-R', repo, '-n', name, '-D', work/name)

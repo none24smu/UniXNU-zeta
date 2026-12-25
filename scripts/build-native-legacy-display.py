@@ -157,6 +157,20 @@ if compile_unit(HARDWARE, OUT / 'ZetaHardware.o', 'ZetaHardware', bsd_extra, bas
 else:
     print('zeta shell: NOT compiled ZetaHardware:\n  ' + '\n  '.join(
         line for line in (OUT / 'ZetaHardware.log').read_text(errors='replace').splitlines() if 'error' in line))
+# ZetaUsbLink.c brings the USB link back after the DSP has taken the port over (zeta_shell_start calls it, weakly).
+if compile_unit(ROOT / 'kits/zeta/ZetaUsbLink.c', OUT / 'ZetaUsbLink.o', 'ZetaUsbLink', bsd_extra, base=c_command, check=False,
+                cwd=c_record['directory']):
+    shell_objects.append(str(OUT / 'ZetaUsbLink.o'))
+    print('zeta shell: compiled ZetaUsbLink')
+else:
+    print('zeta shell: NOT compiled ZetaUsbLink:\n  ' + '\n  '.join(
+        line for line in (OUT / 'ZetaUsbLink.log').read_text(errors='replace').splitlines() if 'error' in line))
+# ZetaWatchdog.c pets the hypervisor's watchdog the firmware started (zeta_shell_start calls it first). Without it the phone resets.
+compile_unit(ROOT / 'kits/zeta/ZetaWatchdog.c', OUT / 'ZetaWatchdog.o', 'ZetaWatchdog', bsd_extra, base=c_command, cwd=c_record['directory'])
+shell_objects.append(str(OUT / 'ZetaWatchdog.o'))
+# NetworkStack.cpp lets configd say that the I/O Registry is quiet (zeta_hardware_start calls it). iOS stays at the logo without it.
+compile_unit(ROOT / 'kits/zeta/NetworkStack.cpp', OUT / 'NetworkStack.o', 'NetworkStack')
+shell_objects.append(str(OUT / 'NetworkStack.o'))
 WIFI = ROOT / 'kits/zeta/wifi'
 wifi_objects, wifi_ok = [], True
 for unit in ('hakios.wifi_pcie.c', 'hakios.radio_pcie.c', 'hakios.lx_pcie.c', 'hakios.qmi.c', 'hakios.sta.c',

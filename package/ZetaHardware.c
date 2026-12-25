@@ -45,6 +45,7 @@ extern void hakios_net_init(void) __attribute__((weak_import));
 extern void hakiospcie_wifi_init(void) __attribute__((weak_import));
 extern void hakiospcie_wifi_init_early(void) __attribute__((weak_import));
 extern void venus_bluetooth_init(void) __attribute__((weak_import));
+extern void zeta_network_stack_start(void) __attribute__((weak_import)); // NetworkStack.cpp
 
 static bool zeta_hw_file(const char *path);
 static const char *zeta_hw_adsp = "off", *zeta_hw_wifi = "off", *zeta_hw_bt = "off";
@@ -150,6 +151,9 @@ void
 zeta_hardware_start(void)
 {
 	thread_t thread;
+	if (zeta_network_stack_start != NULL) {
+		zeta_network_stack_start();
+	}
 	/* mip's bsd_init hook: with wifi_early=1 the radio's low DMA windows are claimed now, before userland fragments memory
 	 * (it powers the root port and reserves; firmware comes later, from hakiospcie_wifi_init). */
 	unsigned early = 0;

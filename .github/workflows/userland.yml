@@ -2,6 +2,8 @@ name: Userland
 # Builds the open-source programs that run inside iOS: the Metal plugin with its Turnip driver, the USB shell and the
 # display and input helper. phone/package.py turns the two artifacts into inputs/userland/.
 on:
+  push:
+    branches: [ios27-clean]
   workflow_dispatch:
 permissions:
   contents: read

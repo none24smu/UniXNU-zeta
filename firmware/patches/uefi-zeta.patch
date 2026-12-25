@@ -1,6 +1,6 @@
 diff --git a/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.c b/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.c
 new file mode 100644
-index 00000000..839b60ab
+index 0000000..839b60a
 --- /dev/null
 +++ b/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.c
 @@ -0,0 +1,229 @@
@@ -235,7 +235,7 @@ index 00000000..839b60ab
 +}
 diff --git a/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.inf b/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.inf
 new file mode 100644
-index 00000000..e41e2f0f
+index 0000000..e41e2f0
 --- /dev/null
 +++ b/Platforms/Microsoft/zetaPkg/Application/ZetaLogView/ZetaLogView.inf
 @@ -0,0 +1,32 @@
@@ -273,7 +273,7 @@ index 00000000..e41e2f0f
 +  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferLogRingSize
 diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.c b/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.c
 new file mode 100644
-index 00000000..42c816e5
+index 0000000..42c816e
 --- /dev/null
 +++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.c
 @@ -0,0 +1,20 @@
@@ -299,7 +299,7 @@ index 00000000..42c816e5
 +}
 diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.inf b/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.inf
 new file mode 100644
-index 00000000..ae9a629a
+index 0000000..ae9a629
 --- /dev/null
 +++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaResetProbeDxe/ZetaResetProbeDxe.inf
 @@ -0,0 +1,22 @@
@@ -327,7 +327,7 @@ index 00000000..ae9a629a
 +  gEfiTimerArchProtocolGuid AND gEfiResetArchProtocolGuid
 diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/KernelProbe.h b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/KernelProbe.h
 new file mode 100644
-index 00000000..ba0c1b3b
+index 0000000..ba0c1b3
 --- /dev/null
 +++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/KernelProbe.h
 @@ -0,0 +1,22 @@
@@ -355,7 +355,7 @@ index 00000000..ba0c1b3b
 +#endif
 diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbDescriptors.h b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbDescriptors.h
 new file mode 100644
-index 00000000..3f208070
+index 0000000..3f20807
 --- /dev/null
 +++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbDescriptors.h
 @@ -0,0 +1,97 @@
@@ -458,7 +458,7 @@ index 00000000..3f208070
 +#endif /* _ZETA_USB_DESCRIPTORS_H_ */
 diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbLogControl.h b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbLogControl.h
 new file mode 100644
-index 00000000..e9885013
+index 0000000..e988501
 --- /dev/null
 +++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/UsbLogControl.h
 @@ -0,0 +1,27 @@
@@ -491,7 +491,7 @@ index 00000000..e9885013
 +#endif
 diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.c b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.c
 new file mode 100644
-index 00000000..e6652fc5
+index 0000000..e6652fc
 --- /dev/null
 +++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.c
 @@ -0,0 +1,763 @@
@@ -1260,7 +1260,7 @@ index 00000000..e6652fc5
 +}
 diff --git a/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.inf b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.inf
 new file mode 100644
-index 00000000..e27a98a8
+index 0000000..e27a98a
 --- /dev/null
 +++ b/Platforms/Microsoft/zetaPkg/Drivers/ZetaUsbSerialDxe/ZetaUsbSerialDxe.inf
 @@ -0,0 +1,45 @@
@@ -1310,7 +1310,7 @@ index 00000000..e27a98a8
 +[Depex]
 +  gEfiUsbDeviceProtocolGuid AND gEfiTimerArchProtocolGuid
 diff --git a/Platforms/Microsoft/zetaPkg/Include/APRIORI.inc b/Platforms/Microsoft/zetaPkg/Include/APRIORI.inc
-index 989e9b14..5b29c162 100644
+index 989e9b1..5b29c16 100644
 --- a/Platforms/Microsoft/zetaPkg/Include/APRIORI.inc
 +++ b/Platforms/Microsoft/zetaPkg/Include/APRIORI.inc
 @@ -2,6 +2,7 @@ APRIORI DXE {
@@ -1403,7 +1403,7 @@ index 989e9b14..5b29c162 100644
 -
  }
 diff --git a/Platforms/Microsoft/zetaPkg/Include/DXE.inc b/Platforms/Microsoft/zetaPkg/Include/DXE.inc
-index 901bce24..d87c8978 100644
+index 901bce2..d87c897 100644
 --- a/Platforms/Microsoft/zetaPkg/Include/DXE.inc
 +++ b/Platforms/Microsoft/zetaPkg/Include/DXE.inc
 @@ -1,6 +1,7 @@
@@ -1496,7 +1496,7 @@ index 901bce24..d87c8978 100644
 +  INF Binaries/zeta/QcomPkg/Drivers/PILProxyDxe/PILProxyDxe.inf
 +  INF Binaries/zeta/QcomPkg/Drivers/SPSSDxe/SPSSDxe.inf
 diff --git a/Platforms/Microsoft/zetaPkg/Include/RAW.inc b/Platforms/Microsoft/zetaPkg/Include/RAW.inc
-index 9192fdbc..64b91446 100644
+index 9192fdb..64b9144 100644
 --- a/Platforms/Microsoft/zetaPkg/Include/RAW.inc
 +++ b/Platforms/Microsoft/zetaPkg/Include/RAW.inc
 @@ -1,4 +1,19 @@
@@ -1520,7 +1520,7 @@ index 9192fdbc..64b91446 100644
      SECTION UI = "SecParti.cfg"
      SECTION RAW = Binaries/zeta/RawFiles/SecParti.cfg
 diff --git a/Platforms/Microsoft/zetaPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Microsoft/zetaPkg/Library/MemoryMapLib/MemoryMapLib.c
-index 7b48d20b..55422885 100644
+index 7b48d20..5542288 100644
 --- a/Platforms/Microsoft/zetaPkg/Library/MemoryMapLib/MemoryMapLib.c
 +++ b/Platforms/Microsoft/zetaPkg/Library/MemoryMapLib/MemoryMapLib.c
 @@ -31,7 +31,8 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
@@ -1542,7 +1542,7 @@ index 7b48d20b..55422885 100644
    {"SECURITY CONTROL", 0x00780000, 0x00007000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
    {"QUP", 0x00800000, 0x00300000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
 diff --git a/Platforms/Microsoft/zetaPkg/zeta.dsc b/Platforms/Microsoft/zetaPkg/zeta.dsc
-index 968c488e..4c4f0f81 100644
+index 968c488..4c4f0f8 100644
 --- a/Platforms/Microsoft/zetaPkg/zeta.dsc
 +++ b/Platforms/Microsoft/zetaPkg/zeta.dsc
 @@ -25,14 +25,6 @@
@@ -1607,7 +1607,7 @@ index 968c488e..4c4f0f81 100644
  
  [LibraryClasses]
 diff --git a/Platforms/Microsoft/zetaPkg/zeta.fdf b/Platforms/Microsoft/zetaPkg/zeta.fdf
-index 9fc9a6d9..b998cd6e 100644
+index 9fc9a6d..b998cd6 100644
 --- a/Platforms/Microsoft/zetaPkg/zeta.fdf
 +++ b/Platforms/Microsoft/zetaPkg/zeta.fdf
 @@ -88,6 +88,10 @@ READ_LOCK_STATUS   = TRUE
@@ -1631,7 +1631,7 @@ index 9fc9a6d9..b998cd6e 100644
    # Device Tree
    #INF EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.inf
 diff --git a/Resources/Configs/zeta.toml b/Resources/Configs/zeta.toml
-index b60cd0c1..f21b7326 100644
+index b60cd0c..f21b732 100644
 --- a/Resources/Configs/zeta.toml
 +++ b/Resources/Configs/zeta.toml
 @@ -1,8 +1,10 @@
@@ -1658,8 +1658,256 @@ index b60cd0c1..f21b7326 100644
  
  #
  # Android Boot Image Kernel Configs
+diff --git a/Resources/MuPatches/Consistent-Start.patch b/Resources/MuPatches/Consistent-Start.patch
+new file mode 100644
+index 0000000..287207c
+--- /dev/null
++++ b/Resources/MuPatches/Consistent-Start.patch
+@@ -0,0 +1,93 @@
++diff --git a/ArmPkg/Library/ArmCacheMaintenanceLib/ArmCacheMaintenanceLib.c b/ArmPkg/Library/ArmCacheMaintenanceLib/ArmCacheMaintenanceLib.c
++index bad5d24..b8ad4ff 100644
++--- a/ArmPkg/Library/ArmCacheMaintenanceLib/ArmCacheMaintenanceLib.c
+++++ b/ArmPkg/Library/ArmCacheMaintenanceLib/ArmCacheMaintenanceLib.c
++@@ -63,10 +63,14 @@ InvalidateInstructionCacheRange (
++   IN      UINTN  Length
++   )
++ {
+++  // Clean to the point of coherency, not only to the point of unification:
+++  // ArmReplaceLiveTranslationEntry () runs with the MMU off for a moment, and
+++  // instruction fetches then come from memory. Code that is still only in a
+++  // data or unified cache would be fetched as whatever memory held before.
++   CacheRangeOperation (
++     Address,
++     Length,
++-    ArmCleanDataCacheEntryToPoUByMVA,
+++    ArmCleanDataCacheEntryByMVA,
++     ArmDataCacheLineLength ()
++     );
++   CacheRangeOperation (
++diff --git a/MdePkg/Library/BaseLib/CpuDeadLoop.c b/MdePkg/Library/BaseLib/CpuDeadLoop.c
++index 01e7b4d..2c0ac0b 100644
++--- a/MdePkg/Library/BaseLib/CpuDeadLoop.c
+++++ b/MdePkg/Library/BaseLib/CpuDeadLoop.c
++@@ -11,6 +11,41 @@
++ 
++ static volatile UINTN  mDeadLoopComparator = 0;
++ 
+++#if defined (MDE_CPU_AARCH64)
+++
+++/**
+++  Resets the device a few seconds after it stopped in a dead loop, so that a
+++  failed start never needs somebody at the phone. The bootloader reboot reason
+++  was set at the start of SEC.
+++
+++**/
+++static VOID
+++DeadLoopReset (
+++  VOID
+++  )
+++{
+++  UINT64  Frequency;
+++  UINT64  Start;
+++  UINT64  Now;
+++
+++  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (Frequency));
+++  __asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (Start));
+++  do {
+++    CpuPause ();
+++    __asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (Now));
+++  } while (Now - Start < Frequency * 5);
+++
+++  {
+++    // PSCI SYSTEM_RESET
+++    register UINT64  Function __asm__ ("x0") = 0x84000009;
+++
+++    __asm__ volatile ("dsb sy; smc #0" : "+r" (Function) : : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+++                      "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+++  }
+++}
+++
+++#endif
+++
++ /**
++   Executes an infinite loop.
++ 
++@@ -28,6 +63,10 @@ CpuDeadLoop (
++ {
++   volatile UINTN  Index;
++ 
+++ #if defined (MDE_CPU_AARCH64)
+++  DeadLoopReset ();
+++ #endif
+++
++   for (Index = mDeadLoopComparator; Index == mDeadLoopComparator;) {
++     CpuPause ();
++   }
++diff --git a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S
++index 9720414..0982248 100644
++--- a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S
+++++ b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S
++@@ -46,6 +46,11 @@
++   // re-enable the MMU
++   msr   sctlr_el\el, x8
++   isb
+++
+++  // drop instructions that were fetched from memory while the MMU was off
+++  ic    iallu
+++  dsb   nsh
+++  isb
++   b     .L2_\@
++ 
++ .L1_\@:
+diff --git a/Silicon/Qualcomm/LahainaPkg/Library/PlatformSecLib/PlatformSec.c b/Silicon/Qualcomm/LahainaPkg/Library/PlatformSecLib/PlatformSec.c
+index 59eba10..c0bcf9d 100644
+--- a/Silicon/Qualcomm/LahainaPkg/Library/PlatformSecLib/PlatformSec.c
++++ b/Silicon/Qualcomm/LahainaPkg/Library/PlatformSecLib/PlatformSec.c
+@@ -9,6 +9,7 @@
+ #include <Library/ArmSmmuDetachLib.h>
+ 
+ #include "PlatformRegisters.h"
++#include "StartRecovery.h"
+ 
+ VOID
+ WakeUpCores ()
+@@ -31,6 +32,10 @@ WakeUpCores ()
+ VOID
+ PlatformInitialize ()
+ {
++  // A failed start must end in the bootloader
++  SetBootloaderReason ();
++  StartWatchdog ();
++
+   // Wake Up Cores
+   WakeUpCores ();
+ 
+diff --git a/Silicon/Qualcomm/LahainaPkg/Library/PlatformSecLib/StartRecovery.h b/Silicon/Qualcomm/LahainaPkg/Library/PlatformSecLib/StartRecovery.h
+new file mode 100644
+index 0000000..ebf58b0
+--- /dev/null
++++ b/Silicon/Qualcomm/LahainaPkg/Library/PlatformSecLib/StartRecovery.h
+@@ -0,0 +1,120 @@
++/** @file
++  A start that fails must end in the bootloader by itself.
++
++  The bootloader reboot reason is set before anything else runs, and the watchdog the hypervisor keeps for this OS is
++  started. A crash resets the phone from CpuDeadLoop (), a silent hang through the watchdog. The kernel takes the
++  watchdog over (ZetaHardware.c).
++
++  Watchdog calls: stock hh_virt_wdt.ko. Reason: stock qcom-reboot-reason.c, PMK8350 SDAM 0x7100, restart@48, bits 1-7.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++#ifndef START_RECOVERY_H_
++#define START_RECOVERY_H_
++
++#define SPMI_CORE      0x0C440000
++#define SPMI_CONFIG    0x0C40A000
++#define SPMI_OBSERVER  0x0E600000
++#define SPMI_CHANNELS  0x0C600000
++
++#define REASON_PPID        0x071
++#define REASON_REGISTER    0x48
++#define REASON_BOOTLOADER  (2 << 1)
++
++#define WATCHDOG_CONTROL   0x86000005
++#define WATCHDOG_PET       0x86000007
++#define WATCHDOG_SET_TIME  0x86000008
++#define WATCHDOG_ENABLE    3
++#define WATCHDOG_BARK_MS   58000
++#define WATCHDOG_BITE_MS   60000
++
++STATIC
++BOOLEAN
++SpmiWait (
++  IN UINTN  Status
++  )
++{
++  for (UINTN Polls = 0; Polls < 100000; Polls++) {
++    UINT32  Value = MmioRead32 (Status);
++
++    if ((Value & 1) != 0) {
++      return (Value & 0xE) == 0;
++    }
++  }
++
++  return FALSE;
++}
++
++STATIC
++VOID
++SetBootloaderReason (
++  VOID
++  )
++{
++  UINT32  Version = MmioRead32 (SPMI_CORE);
++  UINTN   Apid    = MAX_UINTN;
++  UINTN   Observer;
++  UINT32  Before;
++
++  // Arbiter version 5 only, the layout ZetaSpmiKeys.h describes
++  if ((Version < 0x50000000) || (Version >= 0x70000000)) {
++    return;
++  }
++
++  for (UINTN Index = 0; 0x900 + 4 * Index < 0x1100; Index++) {
++    UINT32  Map = MmioRead32 (SPMI_CORE + 0x900 + 4 * Index);
++
++    if ((Map != 0) && (((Map >> 8) & 0xFFF) == REASON_PPID) && ((MmioRead32 (SPMI_CONFIG + 0x700 + 4 * Index) & 7) == 0)) {
++      Apid = Index;
++    }
++  }
++
++  if (Apid == MAX_UINTN) {
++    return;
++  }
++
++  Observer = SPMI_OBSERVER + 0x80 * Apid;
++  MmioWrite32 (Observer, (1U << 27) | (REASON_REGISTER << 4));
++  if (!SpmiWait (Observer + 0x08)) {
++    return;
++  }
++
++  Before = MmioRead32 (Observer + 0x18) & 0xFF;
++  MmioWrite32 (SPMI_CHANNELS + 0x10000 * Apid + 0x10, (Before & 1) | REASON_BOOTLOADER);
++  MmioWrite32 (SPMI_CHANNELS + 0x10000 * Apid, REASON_REGISTER << 4);
++  SpmiWait (SPMI_CHANNELS + 0x10000 * Apid + 0x08);
++}
++
++STATIC
++UINT64
++HypervisorCall (
++  IN UINT64  Function,
++  IN UINT64  Argument1,
++  IN UINT64  Argument2
++  )
++{
++  register UINT64  X0 __asm__ ("x0") = Function;
++  register UINT64  X1 __asm__ ("x1") = Argument1;
++  register UINT64  X2 __asm__ ("x2") = Argument2;
++  register UINT64  X3 __asm__ ("x3") = 0;
++
++  __asm__ volatile ("smc #0" : "+r" (X0), "+r" (X1), "+r" (X2), "+r" (X3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10",
++                    "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++  return X0;
++}
++
++STATIC
++VOID
++StartWatchdog (
++  VOID
++  )
++{
++  if (HypervisorCall (WATCHDOG_SET_TIME, WATCHDOG_BARK_MS, WATCHDOG_BITE_MS) != 0) {
++    return;
++  }
++
++  HypervisorCall (WATCHDOG_PET, 0, 0);
++  HypervisorCall (WATCHDOG_CONTROL, WATCHDOG_ENABLE, 0);
++}
++
++#endif
 diff --git a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c
-index 94324998..0e1a3642 100644
+index 9432499..0e1a364 100644
 --- a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c
 +++ b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/ArmSmmuDetachLib.c
 @@ -21,10 +21,41 @@
@@ -1726,7 +1974,7 @@ index 94324998..0e1a3642 100644
  
  VOID
 diff --git a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/SmmuV2.h b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/SmmuV2.h
-index 81cd715a..e0738204 100644
+index 81cd715..e073820 100644
 --- a/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/SmmuV2.h
 +++ b/Silicon/Qualcomm/QcomPkg/Library/ArmSmmuDetachLib/SmmuV2.h
 @@ -24,6 +24,14 @@
@@ -1766,7 +2014,7 @@ index 81cd715a..e0738204 100644
  //
 diff --git a/Silicon/Silicium/SiliciumPkg/Include/Library/FrameBufferLogRing.h b/Silicon/Silicium/SiliciumPkg/Include/Library/FrameBufferLogRing.h
 new file mode 100644
-index 00000000..0029d7d0
+index 0000000..0029d7d
 --- /dev/null
 +++ b/Silicon/Silicium/SiliciumPkg/Include/Library/FrameBufferLogRing.h
 @@ -0,0 +1,38 @@
@@ -1809,7 +2057,7 @@ index 00000000..0029d7d0
 +
 +#endif /* _FRAME_BUFFER_LOG_RING_H_ */
 diff --git a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
-index 68af9f34..66b566b9 100644
+index 68af9f3..66b566b 100644
 --- a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
 +++ b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
 @@ -5,6 +5,7 @@
@@ -1869,7 +2117,7 @@ index 68af9f34..66b566b9 100644
    for (UINTN i = 0; i < NumberOfBytes; i++) {
      WriteFrameBuffer (FbBase, FbLength, *Buffer++);
 diff --git a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
-index a051e4b5..f3935794 100644
+index a051e4b..f393579 100644
 --- a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
 +++ b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
 @@ -28,3 +28,4 @@
@@ -1878,7 +2126,7 @@ index a051e4b5..f3935794 100644
    gSiliciumPkgTokenSpaceGuid.PcdFrameBufferFreezeWhenFull
 +  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferLogRingSize
 diff --git a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
-index 6f9dcded..d50bfd5f 100644
+index 6f9dcde..d50bfd5 100644
 --- a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
 +++ b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
 @@ -27,6 +27,8 @@

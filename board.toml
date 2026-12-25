@@ -27,7 +27,7 @@ dsc = "Platforms/Microsoft/zetaPkg/zeta.dsc"
 fd = "Build/zetaPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 preflight = ["scripts/check-zeta.py"]
 submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
-patches = ["Resources/MuPatches/Gic-Spurious.patch"]
+patches = ["Resources/MuPatches/Gic-Spurious.patch", "Resources/MuPatches/Consistent-Start.patch"]
 packages = [
   "{uefi}",
   "{uefi}/Platforms/Microsoft",

@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import os
 import struct
+import time
 import subprocess
 import zlib
 from pathlib import Path
@@ -77,6 +78,8 @@ PRODUCT = [
 # What Apple's own iPhone Duo tree (DeviceTree.v68ap, 24A94425) says about the product. iOS recognises the model by product-id; every
 # "is this an iPhone Duo" question is answered by it. Chips and radios this phone does not have are left out.
 u32 = lambda value: struct.pack('<I', value)
+BOOT_FIRMWARE = b'mBoot-20457.12.1'      # the version in Firmware/all_flash/iBoot.v68.RELEASE.im4p
+BOOT_MANIFEST_HASH = hashlib.sha384(b'iPhone19,4 27.1 24A94425').digest()
 DUO_PRODUCT = [
     ('RF-exposure-separation-distance', u32(5)),
     ('activation-protocol-version', u32(2)),
@@ -106,9 +109,11 @@ DUO_PRODUCT = [
     ('front-cam-rotation-isp', u32(180)),
     ('graphics-featureset-class', b'APPLE11\x00'),
     ('graphics-featureset-fallbacks', b'APPLE10:APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0\x00'),
+    ('has-boot-chime', u32(1)),
     ('hearingaid-audio-equalization', u32(1)),
     ('hearingaid-low-energy-audio', u32(1)),
     ('hid-workgroup-interval', u32(1)),
+    ('high-bandwidth-radio', u32(1)),
     ('hme-in-arkit', u32(1)),
     ('hme-refresh-rate', u32(85)),
     ('iap2-protocol-supported', u32(1)),
@@ -142,6 +147,17 @@ DUO_PRODUCT = [
     ('volume-down-button-location', bytes.fromhex('74c60b00d2211100e6ce040000a901001027000000000000')),
     ('volume-up-button-location', bytes.fromhex('74c60b00d22111003ec4020000a901001027000000000000')),
     ('watch-companion', u32(1)),
+    ('single-stage-boot', u32(1)),
+    ('alisha', u32(1)),
+    ('baseband-chipset', b'int2\0'),
+    ('gps-capable', u32(1)),
+    ('has-applelpm', u32(1)),
+    ('low-power-wallet-mode', u32(1)),
+    ('nfc-express', u32(1)),
+    ('public-key-accelerator', u32(1)),
+    ('supports-lotx', u32(1)),
+    ('supports-recoveryos', u32(1)),
+    ('wifi-chipset', b'proxima\0'),          # the radio chip iOS is shown: package/bt/Centauri.cpp
 ]
 # An iPhone Duo has two built-in screens: display 0 is the outer one, exactly as Apple describes it. This phone has none, so the driver
 # (package/NativeLegacyDisplay.cpp) offers one that is never lit.
@@ -230,11 +246,76 @@ def node(name, properties=(), children=()):
     return result + b''.join(children)
 
 
+def apple_nodes(data, *names):
+    """{name: {property: bytes}} of the named nodes of Apple's own device tree."""
+    found = {}
+    def walk(offset):
+        count, children = struct.unpack_from('<II', data, offset); offset += 8; properties = {}
+        for _ in range(count):
+            key = data[offset:offset+32].split(b'\0')[0].decode(); size = struct.unpack_from('<I', data, offset+32)[0] & 0x7fffffff
+            properties[key] = data[offset+36:offset+36+size]; offset += 36 + (size + 3 & ~3)
+        name = properties.get('name', b'').rstrip(b'\0').decode(errors='replace')
+        if name in names: found[name] = properties
+        for _ in range(children): offset = walk(offset)
+        return offset
+    walk(0)
+    if set(names) - set(found): raise SystemExit(f"Apple's device tree has no {set(names) - set(found)}")
+    return found
+
+
+# The most light the Duo 2's panels give at the top of stock's slider (ZetaBacklight.cpp has the same number).
+PANEL_NITS = 680
+
+
+def backlight(path):
+    """/backlight for AppleARMBacklight (ZetaBacklight.cpp): the iPhone Duo's own settings of its main screen, with these
+    panels' limits. On the Duo the screen's settings sit under core-brightness and its display processor takes the brightness;
+    here the framebuffer does, so the word that names the processor stays out."""
+    nodes = apple_nodes(path.read_bytes(), 'backlight', 'brightness-primary')
+    values = {**nodes['backlight'], **nodes['brightness-primary']}
+    for key in ('name', 'device_type', 'AAPL,phandle', 'dcp-brightness-node', 'display-id'): values.pop(key, None)
+    values['user-accessible-max-nits'] = struct.pack('<I', PANEL_NITS << 16)
+    values['edr-max-nits'] = struct.pack('<f', PANEL_NITS)
+    # What each place of the slider means in nits. iOS bends the upper half of the Duo's curve down to the screen's limit as below
+    # (_DisplayCreateWithCapabilitiesAndID); what comes out is fitted to these panels, the lower half stays the Duo's.
+    curve = struct.unpack('<%df' % (len(values['slider-mapping']) // 4), values['slider-mapping']); middle = len(curve) // 2
+    limit, = struct.unpack('<I', nodes['brightness-primary']['user-accessible-max-nits']); limit /= 65536
+    bent = [v * (1 + (i - middle) / (len(curve) - middle - 1) * (limit / curve[-1] - 1)) if i >= middle else v for i, v in enumerate(curve)]
+    low = bent[middle]; fitted = [low + (v - low) * (PANEL_NITS - low) / (limit - low) if i > middle else v for i, v in enumerate(bent)]
+    if fitted != sorted(fitted): raise SystemExit("the slider's curve is not rising")
+    values['backlight-marketing-table'] = struct.pack('<%dI' % len(fitted), *(round(v * 65536) for v in fitted))
+    return node('backlight', [('device_type', b'backlight\0'), *sorted(values.items())])
+
+
 def local_mac(seed, radio):
     """A stable locally administered unicast MAC (bit 1 set, bit 0 clear) for one radio of this board."""
     digest = bytearray(hashlib.sha256(b'zeta ' + radio.encode() + struct.pack('<Q', seed)).digest()[:6])
     digest[0] = (digest[0] & 0xfc) | 0x02
     return bytes(digest)
+
+
+def local_serial(seed):
+    """This phone's serial number: twelve letters like Apple's, but beginning with ZETA, so that it is no Apple phone's."""
+    n = int.from_bytes(hashlib.sha256(b'zeta serial ' + struct.pack('<Q', seed)).digest()[:8], 'little')
+    letters = '0123456789CDFGHJKLMNPQRTVWXY'            # those Apple uses
+    return 'ZETA' + ''.join(letters[n // 28 ** i % 28] for i in range(8))
+
+
+def battery_serials(seed, phone):
+    """The two battery packs' serial numbers, in the form iOS reads: 18 letters, of which the fourth to sixth are the day of making (days
+    since 1970, base 34 without I and O). The packs do not tell that day. The phone's own serial number has the year and the week in which
+    the phone was made (the two pairs of digits after its first seven letters): the Monday of that week. Without one, the day on which this phone went on sale."""
+    import datetime, re
+    day = datetime.date(2021, 10, 21); found = re.fullmatch(r'[0-9A-Z]{7}(2[0-4])([0-5]\d)[0-9A-Z]{3}', phone or '')
+    if found and 1 <= int(found[2]) <= 52: day = datetime.date.fromisocalendar(2000 + int(found[1]), int(found[2]), 1)
+    digits, days, code = '0123456789ABCDEFGHJKLMNPQRSTUVWXYZ', (day - datetime.date(1970, 1, 1)).days, ''
+    for _ in range(3): code = digits[days % 34] + code; days //= 34
+    rest = lambda i: hashlib.sha256(b'zeta battery %d ' % i + struct.pack('<Q', seed)).digest()
+    return b''.join(('ZTA' + code + ''.join(digits[b % 34] for b in rest(i)[:12])).encode() + b'\0' for i in range(2))
+
+
+def text32(value):
+    return value.encode().ljust(32, b'\0')
 
 
 def empty_nvram_proxy():
@@ -333,6 +414,7 @@ def main(argv=None, *, default_identity='iPhone18,2'):
                         help='Explicit DarwinBoot contiguous window request, 256 MiB..8 GiB in 2 MiB steps')
     parser.add_argument('--root-match-volume-uuid', default=None,
                         help='/chosen/root-matching: select the root by the UUID of an IOMedia')
+    parser.add_argument('--phone-serial', default='', help='the serial number the phone gives in fastboot')
     parser.add_argument('--unique-chip-id', type=lambda value: int(value, 16), default=None,
                         help='/chosen/unique-chip-id (8 bytes) and --chip-id (4 bytes) seed XNU IOPlatformUUID; software seeds')
     parser.add_argument('--chip-id', type=lambda value: int(value, 16), default=None)
@@ -340,6 +422,10 @@ def main(argv=None, *, default_identity='iPhone18,2'):
                         help='Comma-separated /cpus reg values (MPIDR Affinity1 numbering), boot CPU 0 first; '
                              'zeta has the eight of the stock tree. More than one adds /psci')
     parser.add_argument('--psci-method', choices=['smc', 'hvc'], default='smc', help='/psci method (stock tree: smc)')
+    parser.add_argument('--sandbox-profiles', type=Path,
+                        help="/chosen/sandbox-profiles-ios27: iOS's sandbox profiles, from the kernel of the user's own IPSW")
+    parser.add_argument('--apple-device-tree', type=Path,
+                        help="the iPhone Duo's own device tree from the user's IPSW, decoded: its brightness settings")
     parser.add_argument('--packed-data-ramdisk', action='store_true',
                         help='PackedRAMDisk placeholder: DarwinBoot hands validated DBRDISK1 extents to the sparse block driver')
     parser.add_argument('--data-ramdisk', action='store_true', help='RAMDisk placeholder for a dense scratch Data seed')
@@ -410,6 +496,8 @@ def main(argv=None, *, default_identity='iPhone18,2'):
 
     cpus = [node('cpu%d' % index, [('state', b'running\0' if index == 0 else b'waiting\0'),
                                    ('reg', struct.pack('<I', reg)),
+                                   # SM8350: four Cortex-A55, then three Cortex-A78 and a Cortex-X1
+                                   ('cluster-type', b'E\0' if reg < 0x400 else b'P\0'),
                                    ('device_type', b'cpu\0'), ('compatible', CPU_COMPATIBLE),
                                    ('timebase-frequency', struct.pack('<I', TIMEBASE))])
             for index, reg in enumerate(cpu_regs)]
@@ -429,6 +517,12 @@ def main(argv=None, *, default_identity='iPhone18,2'):
         *([('target-sub-type', b'V68AP\0')] if args.identity_profile == 'iPhone19,4' else []),
         # hw.model and hw.target are the first name here (V68AP); CoreMotion and others choose the iPhone Duo's settings by it.
         ('compatible', (b'V68AP\0iPhone19,4\0' if args.identity_profile == 'iPhone19,4' else b'') + BOARD_COMPATIBLE),
+        # What an iPhone's boot loader fills in: the processor's name, and from the factory's records the serial number, where it was
+        # sold and the part number. The latter are this phone's own, in the same form.
+        *([('platform-name', text32('t8160')), ('manufacturer', b'Apple Inc.\0'),
+           ('region-info', text32('LL/A')), ('model-number', text32('ZETA2')),
+           *([('serial-number', text32(local_serial(args.unique_chip_id)))] if args.unique_chip_id is not None else [])]
+          if args.identity_profile == 'iPhone19,4' else []),
         ('#address-cells', struct.pack('<I', 2)),
         ('#size-cells', struct.pack('<I', 2)),
     ], [
@@ -442,9 +536,27 @@ def main(argv=None, *, default_identity='iPhone18,2'):
                         *([(f'mac-address-{radio}', local_mac(args.unique_chip_id, radio)) for radio in ('wifi0', 'bluetooth0')]
                           if args.unique_chip_id is not None else []),
                         ('osenvironment', b'main\0'),
+                        # names the folder of firmware made for this one phone: /private/preboot/<hash>/usr/standalone/firmware
+                        ('boot-manifest-hash', BOOT_MANIFEST_HASH),
+                        # the board and signing domain of the iPhone Duo's build manifest, and the switches of a phone as it is sold
+                        *([('board-id', u32(0x0e)), ('security-domain', u32(1)), ('esdm-fuses', u32(0)), ('research-enabled', u32(0)),
+                           ('security-mode-change-enable', u32(0)), ('software-behavior', bytes(16)),
+                           # how the start was checked, by the names of the iPhone Duo's own tree; the start program's version is the IPSW's
+                           ('image4-supported', b''), ('secureboot-key-scheme', b'rsa4096\0'), ('secureboot-certificate-format', b'im4c\0'),
+                           ('cryptex1-key-scheme', b'rsa4096\0'), ('cryptex1-certificate-format', b'x509\0'),
+                           ('effective-security-mode-ap', u32(1)), ('effective-production-status-sep', u32(0)), ('development-cert', u32(0)),
+                           ('mix-n-match-prevention-status', u32(0)), ('display-boot-rotation', u32(0)),
+                           ('firmware-version', BOOT_FIRMWARE.ljust(256, b'\0')),
+                           *([('mac-address-ethernet0', local_mac(args.unique_chip_id, 'ethernet'))]
+                             if args.unique_chip_id is not None else [])]
+                          if args.identity_profile == 'iPhone19,4' else []),
+                        *([('zeta-battery-serials', battery_serials(args.unique_chip_id, args.phone_serial))] if args.unique_chip_id is not None else []),
+                        # The time of day until iOS or the computer sets it (ZetaClock.inc): never before the image was made.
+                        ('zeta-build-time', struct.pack('<q', int(os.environ.get('SOURCE_DATE_EPOCH') or time.time()))),
                         # Read by the kernel's text fixups (native-text-fixup.patch) before the text-fixup0..7 boot arguments.
                         *([('text-fixups', b''.join(f.encode() + b'\0' for f in args.text_fixup))] if args.text_fixup else []),
                         *([('text-fixups-ios27', ios27_text_fixups)] if ios27_text_fixups is not None else []),
+                        *([('sandbox-profiles-ios27', args.sandbox_profiles.read_bytes())] if args.sandbox_profiles else []),
                         # Bootloader contract read by ml_unsafe_kernel_text_init.
                         # This non-Apple platform does not enable Apple CTRR.
                         ('kernel-ctrr-to-be-enabled', struct.pack('<I', 0)),
@@ -481,21 +593,29 @@ def main(argv=None, *, default_identity='iPhone18,2'):
         *([filesystems(args.ephemeral_data_blocks, args.ephemeral_data_template)]
           if args.ephemeral_data_blocks is not None else []),
         *([persistent_filesystems()] if args.persistent_data_fstab else []),
+        # An iPhone's data volume is of the kind "enhanced APFS": launchd starts spaceattributiond (iPhone Storage) only then.
+        # The kernel mounts the volumes itself, so the table of what to mount is left out.
+        *([node('filesystems', [('e-apfs', struct.pack('<I', 1))])]
+          if args.identity_profile == 'iPhone19,4' and args.ephemeral_data_blocks is None and not args.persistent_data_fstab else []),
         node('cpus', children=cpus),
         *([node('psci', [('compatible', b'arm,psci-1.0\0'), ('method', args.psci_method.encode() + b'\0')])] if len(cpus) > 1 else []),
         # Suspend/resume is not implemented: keep the CPU from parking forever.
         # kern.maxvnodes, as sheng sets it: the kernel is built with CONFIG_VNODES=1024 (xsmall), so desiredvnodes clips to
         # 1024 and lsd's first-boot app scan filled the table ("vnode: table is full"; vnode jetsam killed the daemons in a
         # loop). XNU reads the value from /defaults before it clips; this is its own formula, memory/64K + 1024.
-        node('defaults', [('sleep-disabled', struct.pack('<I', 1)),
+        node('defaults', [('sleep-disabled', struct.pack('<I', 1)), ('aod-max-mem', u32(0x12c)), ('ean-storage-present', b''),
                           ('kern.maxvnodes', struct.pack('<I', args.dram_size // 65536 + 1024))]),
         node('options', []),
+        *([backlight(args.apple_device_tree)] if args.apple_device_tree else []),
         node('buttons', [('compatible', b'buttons\0'), ('device_type', b'buttons\0'), ('button-names', BUTTON_NAMES),
                          ('home-button-type', struct.pack('<I', HOME_BUTTON_TYPE))]),
         # The original AppleImage4 panics without a product node.
         node('product', [*identity_product, ('model', BOARD_MODEL)],
              [node('display%d' % n, display + [('display-index', u32(n))]) for n, display in enumerate((DUO_OUTER_DISPLAY, DUO_INNER_DISPLAY))] if args.identity_profile == 'iPhone19,4' else []),
         node('arm-io', [('device_type', b'arm-io\0'),
+                        # the iPhone Duo's processor: SpringBoard, audiomxd, backboardd and others choose their settings by its generation
+                        *([('compatible', b'arm-io,t8160\0'), ('soc-generation', b'H19\0')]
+                          if args.identity_profile == 'iPhone19,4' else []),
                         ('#address-cells', struct.pack('<I', 2)),
                         ('#size-cells', struct.pack('<I', 2)),
                         ('ranges', struct.pack('<QQQ', 0, ARMIO_BASE, ARMIO_SIZE))],

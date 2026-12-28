@@ -11,39 +11,53 @@ XNU kernel built from source, with the iPhone Duo's Home Screen across both pane
 
 | | |
 | --- | --- |
-| Boot, Home Screen in the iPhone Duo's layout, both displays, touch | works; some widgets stay empty |
-| Graphics | Metal through Turnip (Adreno 660); some effects are drawn wrong, and it is slow |
+| Boot, Home Screen in the iPhone Duo's layout, both displays | works; some widgets stay empty |
+| Touch | works on most starts. On some the controller refuses the switch to multi-touch and touch stays dead until the next start |
+| Graphics | Metal through Turnip (Adreno 660). The newest speed and drawing fixes are not in this repository yet |
 | Buttons | power works; volume is untested |
 | Folding | not yet: iOS always sees the phone open and held wide |
-| Battery, Wi-Fi, Bluetooth | the drivers start, but are unfinished: no Wi-Fi or Bluetooth connection yet, see [hardware ports](docs/HARDWARE-PORTS.md) |
-| Sound, calls, camera | no |
+| Wi-Fi | finds networks. Joining, rejoining, sleep and "Forget This Network" work against a simulated network; no real router tried yet |
+| Bluetooth | starts and scans as the iPhone Duo's own radio chip; pairing and sound are untested |
+| AirDrop, Wi-Fi Aware | the radio side runs; never tried with a second device |
+| Battery | both packs, with capacity and cycles, in Settings > Battery Health. The part check and the cell type are emulated |
+| Sound, calls, camera, motion sensors, vibration | no |
 | Stability | several system services crash and restart in the background |
 | Passwords and keys | **not protected.** This phone has no Secure Enclave driver, so iOS's keychain is stored unencrypted. Do not use real accounts |
+
+**State of this branch:** it is the source the phone's current kernel is built from. The steps below have not been run again from a fresh
+clone since the last large update, and `ios/recipe.tar.xz` still describes the data volume from before it.
 
 ## What you need
 
 - A Surface Duo 2 on bootloader 2023.501.53, and a partition dump of it (at least the files in `proprietary-files.txt`).
 - `iPhone19,4_27.1_24A94425_Restore.ipsw`, from Apple.
-- `Kernel_Debug_Kit_26.5.2_build_25F84.dmg`, from Apple's developer downloads (free account).
+- `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` and the `.xip` of Xcode 26.5, from Apple's developer downloads (free account). Only the two SDKs
+  inside Xcode are used; you do not need a Mac.
 - A Linux computer with about 80 GB free and 8 GB of memory, Python 3.12 and these programs:
   - packages: `git gh clang lld llvm make gcc uuid-dev nasm mtools cpio p7zip-full acpica-tools device-tree-compiler fastboot fuse3
-    python3-numpy python3-capstone`
+    python3-numpy python3-capstone python3-venv curl rsync xz-utils cmake ninja-build autoconf automake libtool bison flex m4 tcsh
+    unifdef glslang-tools spirv-tools`
   - [`ipsw`](https://github.com/blacktop/ipsw) (3.1.739), [`UEFIExtract`](https://github.com/LongSoft/UEFITool/releases) (A75), and
     [`apfs-fuse`](https://github.com/sgan81/apfs-fuse) (commit `66b86bd`), all on your `PATH`
 
 ## Build
 
-Fork this repository, enable Actions in the fork, clone the fork, and sign in with `gh auth login`. Then, in the clone:
+Clone this repository. Then, in the clone:
 
 ```sh
-./build.py compile                                  # the kernel, graphics plugin and shell, compiled by GitHub in your fork
 ./build.py kdk   Kernel_Debug_Kit_26.5.2_build_25F84.dmg
+./build.py sdk   Xcode_26.5.xip
+./build.py compile                                  # the kernel, graphics plugin and shell; keep the .dmg until this is done
 ./build.py ipsw  iPhone19,4_27.1_24A94425_Restore.ipsw
 ./build.py firmware  path/to/partition-dump         # the UEFI firmware
 ./build.py finish                                   # the kernel
 ./build.py ios                                      # the iOS filesystem; phone in fastboot, or give --userdata-bytes
 ./build.py image                                    # out/boot.img
 ```
+
+`compile` first builds the few programs a Mac would bring (Apple's linker, `mig` and so on) from their public sources, into
+`inputs/linux`. To let GitHub's Macs compile instead, fork this repository, enable Actions in the fork, clone the fork, sign in
+with `gh auth login` and run `./build.py compile --github`; that needs no Xcode.
 
 Two folders come from your dump by hand, because their partitions differ in format:
 
@@ -77,6 +91,7 @@ After that, every start is `./build.py log` and `./build.py boot` with the phone
 | `firmware/` | changes to the UEFI firmware, applied to pinned public sources |
 | `ios/` | how to turn the IPSW into the installed filesystem, and the table that adapts iOS code to this processor |
 | `phone/` | the files added to the data volume |
+| `linux/` | compiling Apple's code without a Mac: the tools, and stand-ins for the ones Apple does not publish |
 | `shell/` | the USB shell and the display and input helper |
 | `image/` | kernel arguments, trust list and checksums |
 

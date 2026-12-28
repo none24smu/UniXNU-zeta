@@ -8,6 +8,9 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
+#include <IOKit/IOUserClient.h>
+#include <sys/proc.h>
+#include "KeyStoreKeys.inc"
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
@@ -72,6 +75,37 @@ void native_aks_call(uint32_t selector, int32_t result) {
     native_aks_calls = native_aks_calls + 1;
     if (selector < 96) { aks_count[selector] = aks_count[selector] + 1; aks_rc[selector] = result; }
     aks_publish();
+}
+// Every call UniXNU's key store has no answer for (patches/unixnu/keystore). A refused call is told once.
+int32_t native_aks_keys(uint32_t selector, IOExternalMethodArguments *args) {
+    static uint64_t told[2];
+    static unsigned done[2];
+    char name[33];
+    int32_t rc = ZETA_AKS_NOT_MINE;
+    if (!args->structureOutputDescriptor) {
+        uint8_t bytes[ZETA_AKS_ANSWER_MAX];
+        size_t length = 0;
+        rc = zeta_aks_keys(selector, args->scalarInput, args->scalarInputCount, (const uint8_t *)args->structureInput,
+                           args->structureInputSize, args->scalarOutput, &args->scalarOutputCount, bytes, &length);
+        if (!rc && length) {
+            if (!args->structureOutput || args->structureOutputSize < length) rc = kIOReturnNoSpace;
+            else {memcpy(args->structureOutput, bytes, length); args->structureOutputSize = (uint32_t)length;}
+        }
+        memset_s(bytes, sizeof bytes, 0, sizeof bytes);
+    }
+    if (rc == ZETA_AKS_NOT_MINE) rc = kIOReturnUnsupported;
+    const bool key = selector == 10 || selector == 11;
+    if (key && !rc && done[selector - 10]++ < 3) {
+        proc_selfname(name, sizeof name);
+        printf("aks: %s[%d] %s a key of class %u\n", name, proc_selfpid(), selector == 10 ? "wraps" : "unwraps",
+               args->scalarInputCount > 1 ? (unsigned)args->scalarInput[1] : 0);
+    } else if (rc && selector < 128 && !(told[selector / 64] >> selector % 64 & 1)) {
+        told[selector / 64] |= 1ull << selector % 64;
+        proc_selfname(name, sizeof name);
+        printf("aks: %s[%d] call %u refused %#x (in %u + %u, out %u + %u)\n", name, proc_selfpid(), selector, rc,
+               args->scalarInputCount, args->structureInputSize, args->scalarOutputCount, args->structureOutputSize);
+    }
+    return rc;
 }
 static void native_keyevents_probe(void) {
     // On by default with sheng-aks=1 (liveactivitiesd traps on a NULL MKBEventsRegister without it);

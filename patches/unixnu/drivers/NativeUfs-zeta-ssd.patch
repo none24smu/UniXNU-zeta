@@ -1,0 +1,132 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 98f2cf3..94d5b81 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -37,6 +37,7 @@ extern const uint8_t verified_root_key[];
+ #include "RootDiagnostics.h"
+ #include "TransferPoll.h"
+ #include "SmmuTakeover.h"
++#include "ZetaFlash.h"
+ 
+ static UfsRootDiagnostics gRootDiagnostic;
+ static bool gRootDiagnosticEnabled;
+@@ -1237,6 +1238,9 @@ public:
+   bool signedVolumeUuid (char out[37]) const;
+ #endif
+   const char *windowLabel () const { return label; }
++  ZetaFlashWindow flashWindow () const { return { absolute, bytes, &verified }; }
++  // A partition of the SSD (ZetaSsd.cpp) instead of a disk of its own: it only answers for its signature.
++  void becomePartition () { online = true; }
+   bool configure (const char *name, uint64_t absoluteOffset, uint64_t size,
+                   uint64_t policyAbsolute = 0, uint64_t policyBytes = 0);
+   bool start (IOService *provider) override;
+@@ -1472,11 +1476,16 @@ bool NativeUfsBlock::signedVolumeUuid (char out[37]) const
+   return true;
+ }
+ 
++// The system image, when it is a partition of the SSD.
++static NativeUfsBlock *gSystemPartition;
++static IOService *gSsd;
++
+ // Called from the root authorization query in NativeVirtioBlock: -1 when `provider` is not a
+ // UFS window, otherwise 1 if its signed volume UUID equals `uuid`, else 0.
+ extern "C" int native_ufs_block_authenticates (IOService *provider, const char *uuid, uint8_t *digest)
+ {
+   NativeUfsBlock *block = OSDynamicCast (NativeUfsBlock, provider);
++  if (!block && gSystemPartition && zeta_ssd_system_volume (provider, uuid)) block = gSystemPartition;
+   if (!block) {
+     return -1;
+   }
+@@ -1507,6 +1516,8 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+   if (!online) {
+     return kIOReturnNotReady;
+   }
++  const ZetaFlashWindow window = flashWindow ();
++  if (!(absolute & 4095) && zeta_flash_window_io (&window, buffer, block, count, completion)) return kIOReturnSuccess;
+   struct Operations {
+     IOLock *mutex;
+     IOMemoryDescriptor *buffer;
+@@ -1592,7 +1603,7 @@ static char gPendingUuid[4][37];
+ static UfsRootPlan gPublicationPlan;
+ static NativeUfs *gPendingProvider;
+ 
+-static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window)
++static bool mediaWithUuidExists (const char *uuid, IOService *window)
+ {
+   OSDictionary *matching = IOService::serviceMatching ("IOMedia");
+   OSDictionary *properties = OSDictionary::withCapacity (1);
+@@ -1662,7 +1673,10 @@ static void publishThread (void *, wait_result_t)
+       gRootDiagnostic.stage = "root window service start";
+       gRootDiagnostic.publicationPhase = static_cast<unsigned> (UfsRootPhase::Start);
+       gRootDiagnostic.publicationWindow = index;
+-      if (!device->start (gPendingProvider)) return false;
++      if (device == gSystemPartition) {
++        device->becomePartition ();
++        zeta_flash_system_open ();
++      } else if (!device->start (gPendingProvider)) return false;
+       native_ufs_blocks_published = native_ufs_blocks_published + 1;
+       IOLog ("NativeUfs: published %s\n", device->windowLabel ());
+       return true;
+@@ -1676,7 +1690,7 @@ static void publishThread (void *, wait_result_t)
+       bool ready = false;
+       // Diagnostic mode affects reporting only, never the dependency gate.
+       for (unsigned tick = 0; tick <= 300; ++tick) {
+-        ready = mediaWithUuidExists (uuid, device);
++        ready = mediaWithUuidExists (uuid, device == gSystemPartition ? gSsd : device);
+         if (ready || tick == 300) break;
+         IOSleep (100);
+       }
+@@ -1686,6 +1700,13 @@ static void publishThread (void *, wait_result_t)
+     }
+     void discard (unsigned index) { discardPendingWindow (index); }
+   } operations;
++  for (unsigned i = 0; i < gPending; ++i) {
++    const ZetaFlashWindow window = gPendingDevice[i]->flashWindow ();
++    if (!strcmp (gPendingDevice[i]->windowLabel (), "OS") && zeta_flash_system (&window)) gSystemPartition = gPendingDevice[i];
++  }
++  gSsd = zeta_ssd_publish (gPendingProvider, gStoreGeometry.first, (gStoreGeometry.imageBytes + 4095) / 4096,
++                           gStoreGeometry.last + 1 - reserveBlocks ());
++  if (!gSsd) gSystemPartition = nullptr;
+   UfsRootPublicationResult result = ufsPublishRootWindows (operations, gPublicationPlan);
+   if (result.phase != UfsRootPhase::Complete) {
+     gRootDiagnostic.result = result.phase == UfsRootPhase::Start ? kIOReturnIOError : kIOReturnTimeout;
+@@ -1905,6 +1926,8 @@ bool NativeUfs::startRoot (IOService *provider)
+     IOLog ("NativeUfs: root bring-up failed: %s\n", why);
+     return false;
+   }
++  // From here on the controller belongs to ZetaFlash.cpp: many commands at once, with interrupts.
++  if (!zeta_flash_take_over (gHost.hc, gHost.virt)) IOLog ("NativeUfs: one command at a time, no data disk\n");
+   native_ufs_root_step = 2;
+   RootLayout *layout = static_cast<RootLayout *> (IOMalloc (sizeof (RootLayout)));
+   if (!layout || !findRootLayout (layout, &why)) {
+diff --git a/RootCommands.h b/RootCommands.h
+index 996304d..e58a1d9 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -243,6 +243,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
+   if (!gHost.ready || !dst || !blocks || blocks > kDataMax / 4096 || lba > 0xffffffffULL - (blocks - 1)) {
+     return kIOReturnBadArgument;
+   }
++  if (zeta_flash_on ()) return lun ? kIOReturnUnsupported : zeta_flash_read (lba, blocks, dst);
+   IOLockLock (gHost.lock);
+   gRootDiagnostic.lba = lba;
+   uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+@@ -292,7 +293,8 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
+ // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
+ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+ {
+-  if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
++  if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != 0 || !hostInWindow (lba, blocks) ||
++      zeta_flash_on ()) {
+     return kIOReturnBadArgument;
+   }
+   IOLockLock (gHost.lock);
+@@ -309,7 +311,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+ // SYNCHRONIZE CACHE(10) for the whole LUN: everything written so far is on the medium when this returns.
+ static IOReturn hostSyncCache (void)
+ {
+-  if (!gHost.ready || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
++  if (!gHost.ready || zeta_flash_on () || (!gStoreOpen && !gLogOpen)) return kIOReturnNotReady;
+   IOLockLock (gHost.lock);
+   uint8_t cdb[10] = { 0x35 };
+   uint32_t scsi = 0;

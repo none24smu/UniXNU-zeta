@@ -212,6 +212,7 @@ void fail(int stage, int code, const char *what) {
     IOLog("zeta-touch: stage %d failed (%d): %s\n", stage, code, what);
 }
 
+static volatile unsigned gSwitchTest;
 struct Touch {
     Mmio gcc, tlmm[6], wrapper, se, smmu;   // tlmm: SPI pins 20..23, reset 8, interrupt 84
     struct geni_spi spi = {};
@@ -405,10 +406,13 @@ struct Touch {
     }
     // Waits for the next input of `want` (other types are logged and skipped).
     int await(int want, unsigned ms, size_t *length) {
-        for (unsigned tries = 0; tries < 8; ++tries) {
+        // A finger on the glass sends reports all the time: only the time limits the wait.
+        const uint64_t until = mach_absolute_time() + (uint64_t)ms * 19200;
+        for (unsigned tries = 0; mach_absolute_time() < until; ++tries) {
             if (!waitIrq(ms)) return -110;
             const int type = input(length);
             if (type == want) return type;
+            if (tries >= 8) continue;
             IOLog("zeta-touch: waiting for type %d, got %d (%lu bytes)\n", want, type, (unsigned long)*length);
             if (type >= 0) hex("skipped", in, *length < 32 ? *length : 32);
         }
@@ -482,18 +486,28 @@ struct Touch {
         memcpy(body + 4, payload, length);
         return output(outputRegister, body, 4 + content);
     }
-    void mode(unsigned value) {
+    // One switch, true when the controller itself says that it is in the wanted mode.
+    bool switchMode(unsigned value, int *sent, int *answered) {
         size_t length = 0;
-        int r = getFeature(0x05, &length);
-        IOLog("zeta-touch: feature 0x05 before %d\n", r);
-        if (r >= 0) hex("feature 0x05", in, length < 16 ? length : 16);
-        uint8_t payload[187] = {(uint8_t)value};
-        r = setFeature(0x05, payload, sizeof(payload));
-        IOLog("zeta-touch: set feature 0x05 = %u: %d\n", value, r);
+        const uint8_t payload[187] = {(uint8_t)value};
+        spi.error_irq = 0;
+        *sent = setFeature(0x05, payload, sizeof(payload));
         IOSleep(50);
-        r = getFeature(0x05, &length);
-        IOLog("zeta-touch: feature 0x05 after %d\n", r);
-        if (r >= 0) hex("feature 0x05", in, length < 16 ? length : 16);
+        *answered = getFeature(0x05, &length);
+        return *answered >= 0 && length >= 4 && in[2] == 0x05 && in[3] == value;
+    }
+    unsigned wanted = 0;
+    uint64_t lastSwitch = 0;
+    void mode(unsigned value) {
+        int r = 0, answered = 0;
+        bool done = false;
+        wanted = value;
+        for (unsigned round = 1; round <= 5 && !done; ++round) {
+            done = switchMode(value, &r, &answered);
+            IOLog("zeta-touch: set feature 0x05 = %u: %d, answer %d, %s (try %u, engine %#x)\n", value, r, answered,
+                  done ? "switched" : "NOT switched", round, spi.error_irq);
+        }
+        lastSwitch = mach_absolute_time();
         // Vendor output report 0x38 (usages 0x39.., one bit each) is not something the stock HAL or heat library sends on
         // this path; zeta-touch-panels=<bits> sends it only for experiments.
         unsigned panelBits = 0;
@@ -502,6 +516,16 @@ struct Touch {
             r = outputReport(0x38, &panels, 1);
             IOLog("zeta-touch: output report 0x38 = %u: %d\n", panels, r);
         }
+    }
+    // `touch switch N`: there and back N times, to see whether the switch can be relied on.
+    void switchTest(unsigned rounds) {
+        unsigned failed = 0;
+        int r = 0, answered = 0;
+        for (unsigned i = 0; i < 2 * rounds; ++i)
+            if (!switchMode(i & 1 ? wanted : 0, &r, &answered) && ++failed <= 8)
+                IOLog("zeta-touch: switch test: switch %u failed: sent %d, answer %d, engine %#x\n", i, r, answered, spi.error_irq);
+        IOLog("zeta-touch: switch test: %u switches, %u failed\n", 2 * rounds, failed);
+        mode(wanted);
     }
     // Heat frames (reports 0x0a right, 0x3c left): after the body header and 9 bytes of report header, the library's HeatSection
     // at +12, {u32 size, u16, u8 one-byte cells, u8 type 8} then chunks {u32 offset, u32 count, cells}: Zeta's panels are
@@ -611,6 +635,7 @@ struct Touch {
         if (!pinInterrupt && !pinMissed) usePinInterrupt();
         while (!seconds || mach_absolute_time() < end) {
             liftQuiet();
+            if (const unsigned rounds = gSwitchTest) {gSwitchTest = 0; if (wanted) switchTest(rounds);}
             if (!waitIrq(pinInterrupt && !trackers[0].count && !trackers[1].count ? 1000 : 20)) continue;
             size_t length = 0;
             const int type = input(&length);
@@ -622,6 +647,12 @@ struct Touch {
             if (id == 0x0a || id == 0x3c) heat(id == 0x3c, length);
             if ((id == 0x40 || id == 0x42) && pointers++ < 400)
                 IOLog("zeta-touch: pointer %#x tip %u x %u y %u\n", id, in[3] & 1, in[4] | in[5] << 8, in[6] | in[7] << 8);
+            // Pointers instead of grids: the controller is not (or no longer, after a reset of its own) in the wanted mode.
+            if ((id == 0x40 || id == 0x42) && wanted && mach_absolute_time() - lastSwitch > 19200000ull) {
+                IOLog("zeta-touch: pointers instead of finger grids: switching again\n");
+                mode(wanted);
+                continue;
+            }
             if (shown[id]++ < 3) {
                 IOLog("zeta-touch: input type %d id %#x length %u (%lu read)\n", type, id, in[0] | in[1] << 8, (unsigned long)length);
                 hex("input", in, length < 96 ? length : 96);
@@ -670,4 +701,5 @@ void zeta_touch_probe(void) {
         if (kernel_thread_start(swipeThread, reinterpret_cast<void *>(uintptr_t(after)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
 }
+extern "C" void zeta_touch_switch_test(unsigned rounds) { gSwitchTest = rounds; }
 extern "C" void native_touch_finger(int x, int y, int x2, int y2, unsigned ms) { finger(x, y, x2, y2, ms); }

@@ -1,0 +1,76 @@
+--- a/GeniSpi.c
++++ b/GeniSpi.c
+@@ -155,7 +155,8 @@
+ 
+ static int handle_tx(struct geni_spi *s, struct xfer *x) {
+     unsigned bpw = bytes_per_word(s);
+-    size_t max = (size_t)(s->info.tx_fifo_depth - s->tx_wm) * bpw;
++    unsigned room = s->info.tx_fifo_depth - s->tx_wm, used = rd(s, SE_GENI_TX_FIFO_STATUS) & GENI_TX_FIFO_WC;
++    size_t max = (size_t)(used < room ? room - used : 0) * bpw;
+     if (x->tx_rem < max) max = x->tx_rem;
+     const uint8_t *p = x->tx + (x->len - x->tx_rem);
+     size_t i = 0;
+@@ -320,13 +321,19 @@
+             if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
+             continue;
+         }
+-        wr(s, SE_GENI_M_IRQ_CLEAR, st);
++        // The TX watermark is a level: it is cleared after the FIFO has been filled (as spi-geni-qcom.c does), or it is back at
++        // once and the next round writes into a full FIFO.
++        wr(s, SE_GENI_M_IRQ_CLEAR, st & ~GENI_M_TX_FIFO_WATERMARK);
+         if (st & GENI_M_ERRORS) {
++            s->error_irq = st;
+             status = GENI_ERR_IO;
+             break;
+         }
+         if (st & (GENI_M_RX_FIFO_WATERMARK | GENI_M_RX_FIFO_LAST)) handle_rx(s, &x);
+-        if ((st & GENI_M_TX_FIFO_WATERMARK) && tx) handle_tx(s, &x);
++        if (st & GENI_M_TX_FIFO_WATERMARK) {
++            if (tx) handle_tx(s, &x);
++            wr(s, SE_GENI_M_IRQ_CLEAR, GENI_M_TX_FIFO_WATERMARK);
++        }
+         if (st & GENI_M_CMD_DONE) {
+             if (rx && x.rx_rem) handle_rx(s, &x);
+             status = (x.tx_rem || x.rx_rem) ? GENI_ERR_IO : 0;
+--- a/GeniSpi.h
++++ b/GeniSpi.h
+@@ -137,6 +137,7 @@
+ #define GENI_S_COMMON_IRQ_EN (0x3eu | 0x3e00u | (1u<<24) | (1u<<25))
+ #define GENI_M_ERRORS (GENI_M_CMD_OVERRUN | GENI_M_ILLEGAL_CMD | GENI_M_CMD_FAILURE | GENI_M_RX_FIFO_RD_ERR | \
+                        GENI_M_RX_FIFO_WR_ERR | GENI_M_TX_FIFO_RD_ERR | GENI_M_TX_FIFO_WR_ERR)
++#define GENI_TX_FIFO_WC 0x0fffffffu    // TX_FIFO_STATUS: words waiting
+ // RX_FIFO_STATUS
+ #define GENI_RX_LAST (1u<<31)
+ #define GENI_RX_LAST_VALID_SHIFT 28
+@@ -191,6 +192,7 @@
+     uint32_t snap_irq, snap_status, snap_txfs, snap_rxfs;  // registers read just before a timed-out transfer is cancelled
+     uint32_t snap_dma_tx, snap_dma_rx, snap_dma_txin, snap_dma_rxin;
+     int snap_valid;
++    uint32_t error_irq;                                    // M_IRQ_STATUS of the last transfer that ended with an error
+     uint32_t last_tx_in, last_rx_in;                  // SE_DMA_{TX,RX}_LEN_IN after the latest DMA transfer: bytes the engine moved
+     // SE DMA mode (for engines whose FIFO interface is disabled and that cannot be re-enabled from the host): transfers go
+     // through two caller-provided buffers that the serial engine's DMA master can reach at tx_phys/rx_phys. The caller owns
+--- a/Test/geni-spi.c
++++ b/Test/geni-spi.c
+@@ -117,6 +117,7 @@
+         unsigned words = m->rxt - m->rxh;
+         return words | ((m->irq & GENI_M_RX_FIFO_LAST) && words <= 1 ? GENI_RX_LAST | (m->last_valid << GENI_RX_LAST_VALID_SHIFT) : 0);
+     }
++    case SE_GENI_TX_FIFO_STATUS: return m->txn;
+     case SE_GENI_RX_FIFOn: return m->rxh < m->rxt ? m->rxq[m->rxh++ % 4096] : 0xdeadbeef;
+     default: return m->reg[r / 4];
+     }
+@@ -125,7 +126,12 @@
+ static void se_wr(void *ctx, uint32_t r, uint32_t v) {
+     struct sim *m = ctx;
+     switch (r) {
+-    case SE_GENI_M_IRQ_CLEAR: m->irq &= ~v; return;
++    case SE_GENI_M_IRQ_CLEAR:
++        m->irq &= ~v;
++        // The watermark is a level: cleared while the FIFO is still low, it is back at once.
++        if (m->active && m->tx_ops && m->reg[SE_GENI_TX_WATERMARK_REG / 4] && m->txn <= m->reg[SE_GENI_TX_WATERMARK_REG / 4])
++            m->irq |= GENI_M_TX_FIFO_WATERMARK;
++        return;
+     case SE_DMA_TX_IRQ_CLR: m->dma_tx_stat &= ~v; return;
+     case SE_DMA_RX_IRQ_CLR: m->dma_rx_stat &= ~v; return;
+     case SE_DMA_TX_FSM_RST: case SE_DMA_RX_FSM_RST: m->fsm_rst++; return;

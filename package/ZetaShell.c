@@ -96,6 +96,7 @@ struct zeta_battery_pack {
 };
 extern bool zeta_battery_pack_last(unsigned index, struct zeta_battery_pack *pack);
 extern int64_t zeta_clock(int64_t set);   // CpuFreqProbe.cpp
+extern void zeta_touch_switch_test(unsigned rounds) __attribute__((weak_import));   // TouchProbe.cpp
 extern void native_touch_finger(int x, int y, int x2, int y2, unsigned ms) __attribute__((weak_import));   // TouchProbe.cpp
 extern int zeta_gpu_shell(int argc, char **argv) __attribute__((weak_import));   // GpuWatch.inc
 extern unsigned zeta_panel_hz(unsigned hz) __attribute__((weak_import));
@@ -778,6 +779,12 @@ static int run(char *text) {
     if (!strcmp(c, "frames")) return zeta_frames_shell ? zeta_frames_shell(argc > 1 ? (unsigned)number(argv[1], &ok) : 60) : ENOTSUP;
     if (!strcmp(c, "gpu")) return zeta_gpu_shell ? zeta_gpu_shell(argc, argv) : ENOTSUP;
     if (!strcmp(c, "ps")) return ps();
+    if (!strcmp(c, "touch") && argc == 3 && !strcmp(argv[1], "switch")) {   // the result goes to the log
+        const unsigned rounds = (unsigned)number(argv[2], &ok);
+        if (!zeta_touch_switch_test || !ok || !rounds || rounds > 1000) return EINVAL;
+        zeta_touch_switch_test(rounds);
+        return 0;
+    }
     if (!strcmp(c, "touch") && (argc == 3 || argc >= 5)) {
         if (!native_touch_finger) return ENOTSUP;
         const int x = (int)number(argv[1], &ok), y = (int)number(argv[2], &ok);

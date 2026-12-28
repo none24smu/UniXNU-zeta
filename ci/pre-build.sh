@@ -15,6 +15,9 @@ cp "$DEVICE_DIR"/patches/unixnu/drivers/*.patch patches/drivers/
 # UniXNU's key store hands the calls it does not know to this phone's (package/KeyStoreKeys.inc).
 git -C drivers/NativeKeyStoreEvents checkout -q -f
 git -C drivers/NativeKeyStoreEvents apply "$DEVICE_DIR/patches/unixnu/keystore/NativeKeyStoreEvents-calls.patch"
+# Sends longer than the SPI engine's FIFO: the touch controller's switch to finger grids is one.
+git -C drivers/NativeGeniSpi checkout -q -f
+git -C drivers/NativeGeniSpi apply "$DEVICE_DIR/patches/unixnu/spi/NativeGeniSpi-long-sends.patch"
 python3 scripts/build-apfs-mldsa-12377.py --source "$RUNNER_TEMP/corecrypto-2026" --output "$RUNNER_TEMP/mldsa-prepared" --prepare-only
 printf 'APFS_MLDSA_SOURCE=%s\n' "$RUNNER_TEMP/corecrypto-2026" >> "$GITHUB_ENV"
 python3 "$DEVICE_DIR/scripts/check-zeta-cache-batch.py" --unixnu . --output "$RUNNER_TEMP/cache-batch-host"

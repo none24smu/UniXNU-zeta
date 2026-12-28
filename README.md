@@ -11,8 +11,7 @@ XNU kernel built from source, with the iPhone Duo's Home Screen across both pane
 
 | | |
 | --- | --- |
-| Boot, Home Screen in the iPhone Duo's layout, both displays | works; some widgets stay empty |
-| Touch | works on most starts. On some the controller refuses the switch to multi-touch and touch stays dead until the next start |
+| Boot, Home Screen in the iPhone Duo's layout, both displays, touch | works; some widgets stay empty |
 | Graphics | Metal through Turnip (Adreno 660). The newest speed and drawing fixes are not in this repository yet |
 | Buttons | power works; volume is untested |
 | Folding | not yet: iOS always sees the phone open and held wide |

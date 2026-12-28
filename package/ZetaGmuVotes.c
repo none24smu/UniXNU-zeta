@@ -68,6 +68,7 @@ unsigned ZetaGmuGpuLevels(unsigned bin)
     }
 }
 static const Level *bin_levels(unsigned bin) {return levels + (LEVELS - ZetaGmuGpuLevels(bin));}
+uint32_t ZetaGmuLevelKHz(unsigned bin, unsigned level) {return level < ZetaGmuGpuLevels(bin) ? bin_levels(bin)[level].hz / 1000 : 0;}
 
 /* rpmh_arc_cmds: the level count ends at the first zero after a non-zero entry. */
 static unsigned arc_count(const ZetaGmuDbEntry *e)

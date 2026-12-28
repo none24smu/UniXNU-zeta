@@ -1,0 +1,117 @@
+--- a/ArmSmmu4KAudit.c
++++ b/ArmSmmu4KAudit.c
+@@ -31,7 +31,7 @@
+     uint64_t pool_bytes=(uint64_t)a->capacity_pages*PAGE;
+     if((c->table_physical&4095) || c->table_physical>=limit || pool_bytes>limit-c->table_physical)
+         return ArmSmmu4KBadRange;
+-    if(root!=c->table_physical || b->root_physical!=root || b->mair!=0xff44 ||
++    if(root!=c->table_physical || b->root_physical!=root || b->mair!=ARM_SMMU_4K_MAIR ||
+         !b->table_pages || b->table_pages>a->capacity_pages || !b->leaf_pages ||
+         b->start_level!=4-(c->input_bits-12+8)/9 || b->upper_region>1)
+         return ArmSmmu4KStateMismatch;
+--- a/ArmSmmu4K.c
++++ b/ArmSmmu4K.c
+@@ -88,7 +88,7 @@
+         }
+     }
+     result->root_physical = pool;
+-    result->mair = 0xff44;
++    result->mair = ARM_SMMU_4K_MAIR;
+     result->table_pages = required;
+     result->leaf_pages = leaves;
+     result->start_level = start;
+--- a/ArmSmmu4KContext.c
++++ b/ArmSmmu4KContext.c
+@@ -15,7 +15,7 @@
+     if(!c || !r)return !c && !r;
+     if(c->input_bits<32 || c->input_bits>48 || width_code(c->output_bits)<0 ||
+         (c->table_physical&4095) || r->root_physical!=c->table_physical ||
+-        r->mair!=0xff44 || r->upper_region!=upper || !r->table_pages ||
++        r->mair!=ARM_SMMU_4K_MAIR || r->upper_region!=upper || !r->table_pages ||
+         r->leaf_pages>c->leaf_budget || r->table_pages>UINT64_MAX/4096 ||
+         r->start_level!=4-(c->input_bits-12+8)/9)return 0;
+     uint64_t limit=UINT64_C(1)<<c->output_bits;
+@@ -45,7 +45,7 @@
+     v.cbar=0x1f300; /* Stage1 translation, stage2 bypass; weakest bypass attrs. */
+     v.cba2r=1;      /* AArch64. No stage2 VMID or guest translation. */
+     v.tcr=UINT32_C(2)<<30; /* TG1=4K, TG0=4K. */
+-    unsigned walk=c->coherent_walk?0x3500:0x2000;
++    unsigned walk=c->coherent_walk?0x3500:0x2c00; /* Else outer write-back without write-allocate, as IO_PGTABLE_QUIRK_QCOM_USE_LLC_NWA. */
+     if(c->lower)v.tcr|=walk|(64-c->lower->input_bits);
+     else v.tcr|=1u<<7; /* EPD0 */
+     if(c->upper)v.tcr|=(walk|(64-c->upper->input_bits))<<16;
+@@ -54,7 +54,7 @@
+     v.ttbr0=(uint64_t)c->asid<<48;v.ttbr1=v.ttbr0;
+     if(c->lower)v.ttbr0|=c->lower_tables->root_physical;
+     if(c->upper)v.ttbr1|=c->upper_tables->root_physical;
+-    v.mair0=0xff44;v.mair1=0;
++    v.mair0=ARM_SMMU_4K_MAIR;v.mair1=0;
+     v.sctlr=0x1067|(c->stall_on_fault<<7)|(c->continue_after_fault<<8);
+     v.reserved_zero=0;
+     *out=v;
+--- a/ArmSmmu4K.h
++++ b/ArmSmmu4K.h
+@@ -7,6 +7,10 @@
+ extern "C" {
+ #endif
+ 
++/* Index 0: not cached by the device's own caches or the CPU's, but by the system cache in front of the memory, which takes a line on a
++ * read and not on a write (stock msm-5.4 io-pgtable-arm.c ARM_LPAE_MAIR_ATTR_LLC_NWA). Index 1: write-back, coherent with the CPU. */
++#define ARM_SMMU_4K_MAIR 0xffe4
++
+ typedef enum {
+     ArmSmmu4KSuccess = 0, ArmSmmu4KArgument, ArmSmmu4KBadRange,
+     ArmSmmu4KOverlap, ArmSmmu4KCapacity, ArmSmmu4KBudget,
+@@ -28,7 +32,7 @@
+ } ArmSmmu4KRange;
+ typedef struct {
+     uint64_t root_physical;
+-    uint64_t mair;                 /* NC at index 0, WB/WA at index 1. */
++    uint64_t mair;                 /* System cache only at index 0, WB/WA at index 1. */
+     size_t table_pages, leaf_pages;
+     unsigned start_level;
+     unsigned upper_region;        /* 0=Build TTBR0, 1=BuildUpper TTBR1. */
+--- a/ArmSmmu4KLive.c
++++ b/ArmSmmu4KLive.c
+@@ -34,7 +34,7 @@
+         pages+=(size_t)extra;
+     }
+     if(pages>a->capacity_pages || (d && pages==a->capacity_pages))return ArmSmmu4KCapacity;
+-    *out=(ArmSmmu4KResult){a->config.table_physical,0xff44,pages,0,start,a->upper_region};
++    *out=(ArmSmmu4KResult){a->config.table_physical,ARM_SMMU_4K_MAIR,pages,0,start,a->upper_region};
+     return ArmSmmu4KSuccess;
+ }
+ static uint64_t descriptor(const ArmSmmu4KRange *r,uint64_t iova)
+--- a/test_context.c
++++ b/test_context.c
+@@ -95,7 +95,7 @@
+             if(mode&2)expected|=source_tcr(input,1,coherent);
+             if(mode==3)expected&=~((1u<<7)|(1u<<23));
+             CHECK(v.tcr==expected && v.tcr2==(source_tcr2(output)|(1u<<4)));
+-            CHECK(v.cbar==0x1f300 && v.cba2r==1 && v.mair0==0xff44 && !v.mair1 && !v.reserved_zero);
++            CHECK(v.cbar==0x1f300 && v.cba2r==1 && v.mair0==ARM_SMMU_4K_MAIR && !v.mair1 && !v.reserved_zero);
+             CHECK(v.sctlr==(0x1067|((fault&1)<<7)|((fault>>1)<<8)));
+             CHECK(v.ttbr0==((uint64_t)c.asid<<48|(mode&1?a.table_physical:0)));
+             CHECK(v.ttbr1==((uint64_t)c.asid<<48|(mode&2?b.table_physical:0)));
+--- a/test_live.c
++++ b/test_live.c
+@@ -222,7 +222,7 @@
+     unsigned count=0;
+     for(size_t index=0;index<slots;++index)for(unsigned bit=0;bit<2;++bit) {
+         memset(&state,0,sizeof(state));
+-        state.tables=(ArmSmmu4KResult){arena.config.table_physical,0xff44,slots/512,0,0,1};state.prepared=1;
++        state.tables=(ArmSmmu4KResult){arena.config.table_physical,ARM_SMMU_4K_MAIR,slots/512,0,0,1};state.prepared=1;
+         memcpy(tables,snapshot,sizeof(tables));tables[index]^=UINT64_C(1)<<(bit?53:0);reset_counters();
+         CHECK(update(0,0,&r,1)==ArmSmmu4KStateMismatch);
+         CHECK(state.poisoned && !result.descriptor_writes && !f.writes && !result.complete);++count;
+--- a/test_tables.c
++++ b/test_tables.c
+@@ -41,7 +41,7 @@
+ }
+ static void verify(const ArmSmmu4KConfig *config, const ArmSmmu4KRange *ranges, size_t n, const ArmSmmu4KResult *result)
+ {
+-    CHECK(result->root_physical == config->table_physical && result->mair == 0xff44 && !result->upper_region);
++    CHECK(result->root_physical == config->table_physical && result->mair == ARM_SMMU_4K_MAIR && !result->upper_region);
+     size_t leaves = 0;
+     memset(visited, 0, sizeof(visited));
+     CHECK(graph(0, result->start_level, result, &leaves) == result->table_pages);

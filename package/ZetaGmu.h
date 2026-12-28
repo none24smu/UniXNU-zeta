@@ -85,6 +85,8 @@ ZetaGmuDbStatus ZetaGmuCommandDbInputs(const uint8_t *db, size_t bytes, ZetaGmuD
 /* The stock DT power-level bin for the qfprom speed-bin fuse (0x784000 + 0x17b, bits 5..7): bins 0/5/7 top at 840 MHz,
  * 1/3 at 900 MHz. Returns 0 for a fuse value the stock DT has no table for. */
 unsigned ZetaGmuGpuLevels(unsigned speed_bin);
+/* The clock of one of them. */
+uint32_t ZetaGmuLevelKHz(unsigned speed_bin, unsigned level);
 /* build_dcvs_table + build_bw_table of adreno_a6xx_rpmh.c for that bin and the LPDDR5 (ddr8) bus table; ACD and IFPC off.
  * The command DB values are the board's, never defaults. */
 AdrenoHfiStartupStatus ZetaGmuBuildStartup(const ZetaGmuDbInputs *, unsigned speed_bin, AdrenoHfiStartupConfig *);

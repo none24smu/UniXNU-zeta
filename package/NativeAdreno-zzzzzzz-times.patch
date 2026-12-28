@@ -1,0 +1,435 @@
+--- a/NativeAdrenoABI.h
++++ b/NativeAdrenoABI.h
+@@ -46,7 +46,7 @@
+ struct NativeAdrenoAbiBoAlloc {
+     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
+     uint32_t align_log2;          /* 12..24 */
+-    uint32_t contiguous;          /* 1 requires one raw physical span */
++    uint32_t contiguous;          /* 1 requires one raw physical span; 2: scattered, coherent (NativeAdrenoDeviceCachedCoherent), mapped kIOMapCopybackCache */
+ };
+ struct NativeAdrenoAbiBoAllocReply {
+     uint64_t handle;              /* opaque to userspace, nonzero */
+@@ -128,7 +128,7 @@
+  * them from the pinned sources (a6xx catalog, UBWC config, the programmed UCHE ranges), never from a guess. */
+ enum {
+     NativeAdrenoDeviceClientIova = 1,     /* flags: the client chooses BO addresses (BoMap iova) */
+-    NativeAdrenoDeviceCachedCoherent = 2  /* flags: unused until IO-coherent BO memory exists */
++    NativeAdrenoDeviceCachedCoherent = 2  /* flags: the board proved that the GPU sees the CPU caches; BoAlloc may ask for coherent memory */
+ };
+ struct NativeAdrenoAbiDeviceInfo {
+     uint32_t chip_id;             /* ADRENO_CHIPID, e.g. 0x43050a01 */
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -243,6 +243,23 @@
+     if(status)return status;
+     write_combined_=true;return kIOReturnSuccess;
+ }
++IOReturn NativeAdrenoMemory::makeDeviceOnly()
++{
++    if(pooled_ && pool.write_combined)return makeWriteCombined();
++    if(!(descriptor_ || pooled_) || imported_ || !prepared_ || quarantined_ || device_references_ || write_combined_ || !mapping_ || !span_count_)
++        return kIOReturnNotReady;
++    const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoCleanInvalidate);
++    if(!status)device_only_=true;
++    return status;
++}
++IOReturn NativeAdrenoMemory::combineForClient()
++{
++    if(!device_only_)return kIOReturnSuccess;
++    if(!prepared_ || quarantined_)return kIOReturnNotReady;
++    const IOReturn status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,true);
++    if(status)return status;
++    device_only_=false;write_combined_=true;return kIOReturnSuccess;
++}
+ IOReturn NativeAdrenoMemory::release()
+ {
+     native_adreno_trace_stage=30;
+@@ -276,7 +293,7 @@
+     }
+     if(pooled_) {poolGive(pool_offset_,bytes_);pooled_=false;prepared_=false;pool_offset_=0;}
+     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+-    mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;
++    mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=device_only_=false;
+     return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoMemory::holdForDevice()
+@@ -296,6 +313,7 @@
+     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
+     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
+     if(imported_)return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
++    if(device_only_)return kIOReturnSuccess;
+     if(write_combined_)   /* no CPU mapping should cache these pages; if one does, reach its lines through the physical pages */
+         return include_write_combined?maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean):kIOReturnSuccess;
+     return NativeAdrenoMaintainOwnedPages(static_cast<unsigned char *>(mapping_)+offset,bytes,
+@@ -307,7 +325,7 @@
+     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
+     /* Imported pages may hold the owner's unrelated dirty lines next to the GPU's writes: clean as well as invalidate. */
+     if(imported_)return maintainImported(offset,bytes,NativeAdrenoCleanInvalidate);
+-    if(write_combined_)return kIOReturnSuccess;
++    if(write_combined_ || device_only_)return kIOReturnSuccess;
+     return NativeAdrenoMaintainOwnedPages(static_cast<unsigned char *>(mapping_)+offset,bytes,NativeAdrenoInvalidate);
+ }
+ /* Imported pages have no kernel mapping here (and write-combined ones only a non-cacheable one); maintain each span's part of
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -43,7 +43,7 @@
+     NativeAdrenoPhysicalSpan *spans_=nullptr;
+     size_t bytes_=0,span_count_=0,span_capacity_=0;
+     uint32_t device_references_=0;
+-    bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false;
++    bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false,device_only_=false;
+     size_t pool_offset_=0;
+     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+ public:
+@@ -81,6 +81,11 @@
+      * write-combined, so publishForDevice/acquireDeviceWrites have nothing left to do. release() restores the default attribute. */
+     IOReturn makeWriteCombined();
+     bool writeCombined() const {return write_combined_;}
++    /* After allocate(), instead of makeWriteCombined(): the pages are cleaned and invalidated once and no CPU touches them any more, so nothing
++     * is maintained around the GPU's work. combineForClient() makes them write-combined when a client maps them after all. */
++    IOReturn makeDeviceOnly();
++    IOReturn combineForClient();
++    bool cached() const {return !write_combined_ && !device_only_;}
+     /* NativeAdrenoReassertWriteCombined over this object's pages; nothing for an object that is not write-combined, nor for one from the
+      * BO pool: XNU set scattered BOs' pages back to the default attribute (int-160: 123847 pages), never a pool page (int-161: none in
+      * 1280 submissions, while walking the pool's pages took 0.65 ms of each). The submissions' line audit still covers every object. */
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -166,6 +166,7 @@
+     IOReturn clientClose() APPLE_KEXT_OVERRIDE;
+     void free() APPLE_KEXT_OVERRIDE;
+     IOReturn clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++    IOOptionBits viewOptions(UInt32 token);
+     IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
+         IOExternalMethodDispatch *dispatch,OSObject *target,void *reference) APPLE_KEXT_OVERRIDE;
+ };
+@@ -317,6 +318,12 @@
+     if(core_ && !live_) {delete core_;core_=nullptr;}
+     IOUserClient::free();
+ }
++/* A coherent BO is ordinary cached memory for the client; any other needs an uncached view. */
++IOOptionBits AGXDeviceUserClient::viewOptions(UInt32 token)
++{
++    NativeAdrenoMemory *memory=live_?core_->memoryForToken(token):nullptr;
++    return kIOMapAnywhere|(memory && memory->cached()?kIOMapCopybackCache:kIOMapInhibitCache);
++}
+ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory)
+ {
+     if(memory)*memory=nullptr;
+@@ -347,7 +354,7 @@
+     if(!views_)views_=IONewZero(View,MaxViews);
+     if(!views_) {IOLockUnlock(g.lock);return kIOReturnNoMemory;}
+     for(size_t i=0;i<MaxViews;++i)if(views_[i].descriptor && views_[i].token==type) {
+-        views_[i].descriptor->retain();*memory=views_[i].descriptor;*options=kIOMapAnywhere|kIOMapInhibitCache;
++        views_[i].descriptor->retain();*memory=views_[i].descriptor;*options=viewOptions(type);
+         native_adreno_view_diag[2]=native_adreno_view_diag[2]+1;
+         IOLockUnlock(g.lock);
+         return kIOReturnSuccess;
+@@ -382,7 +389,7 @@
+                         status=kIOReturnNoResources;
+                     } else {
+                         *memory=descriptor;
+-                        *options=kIOMapAnywhere|kIOMapInhibitCache;
++                        *options=viewOptions(type);
+                         native_adreno_view_diag[1]=native_adreno_view_diag[1]+1;
+                         status=kIOReturnSuccess;
+                     }
+@@ -671,9 +678,9 @@
+         connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
+         native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
+     }
+-    /* limit caps the connections granted to each process name, so one process that crashes on every launch cannot loop forever, and cannot use
+-     * up the others' opens; a process other than the render server gets at most eight per boot. */
+-    const unsigned cap=strncmp(opener,"backboardd",sizeof opener)?(limit && limit<8?limit:8):limit;
++    /* limit caps the render server's connections, so one that crashes on every launch cannot loop forever. Another process may open the GPU as
++     * often as it is started, as on any iPhone. */
++    const unsigned cap=strncmp(opener,"backboardd",sizeof opener)?0:limit;
+     IOLockLock(g.lock);
+     NativeAdrenoClientRecord *record=kernel?nullptr:clientRecord(opener);
+     const bool capped=cap && record && record->opens>=cap;
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -23,6 +23,11 @@
+     RingA6xxCacheFlushTs = 0x04,  /* CACHE_FLUSH_TS, adreno_pm4types.h */
+     RingA6xxPrologueWords = 4,    /* a6xx_submit(): CP_EVENT_WRITE PC_CCU_INVALIDATE_DEPTH, then _COLOR */
+     RingBlockBytes = 32,
++    RingAlwaysOnCounter = 0x0980, /* CP_ALWAYS_ON_COUNTER, 64 bits */
++    RingRegToMem = 0x3e,          /* CP_REG_TO_MEM: register, CNT bits 18..29, 64B bit 30, then the address */
++    RingRbDoneTs = 0x16,          /* RB_DONE_TS */
++    RingEventTimestamp = 1u << 30,/* CP_EVENT_WRITE: store the always-on counter instead of the data word */
++    RingStampWords = 4+5,
+     /* A7XX framing, as a7xx_submit() in the pinned a6xx_gpu.c emits it: CP_THREAD_CONTROL (0x17; THREAD bits 0..1,
+      * BR 1, BV 2, BOTH 3; SYNC_THREADS bit 31), CP_SET_MARKER (0x65; 0x101 IFPC disable, 0x100 enable), CCU_INVALIDATE_DEPTH
+      * 0x18 / CCU_INVALIDATE_COLOR 0x19 and CP_WAIT_TIMESTAMP (0x14) from adreno_pm4.xml. User command streams synchronize
+@@ -225,7 +230,7 @@
+     if(!words || !word_count || word_count>SIZE_MAX/sizeof(uint32_t))return kIOReturnBadArgument;
+     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
+     const bool reset=framed && reset_pending_ && !a6xx_;
+-    const uint32_t extra=!framed?RingFenceWords:a6xx_?RingA6xxPrologueWords+RingFenceWords:
++    const uint32_t extra=!framed?RingFenceWords:a6xx_?RingA6xxPrologueWords+RingFenceWords+(stamped()?RingStampWords:0):
+         RingPrologueWords+(reset?RingResetWords:0)+RingFramedFenceWords;
+     if(word_count>size_words-extra-8)return kIOReturnNoResources;
+     uint32_t rptr=0;IOReturn status=readRptr(&rptr);
+@@ -233,12 +238,25 @@
+     const uint32_t used=(next_-rptr)&mask;
+     if(word_count+extra+8>size_words-used)return kIOReturnNoResources;
+     uint32_t at=next_;
++    const uint64_t stamp=fence_iova_+StampOffset+16*((seqno_+1)&31);
++    if(framed && stamped()) {
++        uint32_t begin[4];const uint32_t payload[3]={RingAlwaysOnCounter|(2u<<18)|(1u<<30),(uint32_t)stamp,(uint32_t)(stamp>>32)};
++        if(packet(begin,0,RingRegToMem,payload,3)!=4)return poison();
++        for(uint32_t i=0;i<4;++i)ring_[(at+i)&mask]=begin[i];
++        at=(at+4)&mask;
++    }
+     if(framed) {
+         status=emitPrologue(at,reset,&at);
+         if(status)return status;
+     }
+     for(size_t i=0;i<word_count;++i)ring_[(at+i)&mask]=words[i];
+     at=(at+(uint32_t)word_count)&mask;
++    if(framed && stamped()) {
++        uint32_t done[5];const uint32_t payload[4]={RingRbDoneTs|RingEventTimestamp,(uint32_t)(stamp+8),(uint32_t)((stamp+8)>>32),0};
++        if(packet(done,0,RingFenceOpcode,payload,4)!=5)return poison();
++        for(uint32_t i=0;i<5;++i)ring_[(at+i)&mask]=done[i];
++        at=(at+5)&mask;
++    }
+     uint32_t end=0;
+     status=framed && !a6xx_?emitFramedFence(at,seqno_+1,&end):emitFence(at,seqno_+1,&end);
+     if(status)return status;
+@@ -254,11 +272,24 @@
+     }
+     if(cache_.publish(cache_.cookie,ring_,ring_bytes_))return poison();
+     if(io_.barrier(io_.cookie))return poison();
++    if(framed && stamped()) {
++        uint32_t low=0,high=0;
++        if(io_.read32(io_.cookie,RingAlwaysOnCounter,&low) || io_.read32(io_.cookie,RingAlwaysOnCounter+1,&high))return poison();
++        doorbell_[(seqno_+1)&31]=(uint64_t)high<<32|low;
++    }
+     if(io_.write32(io_.cookie,RingWptr,end))return poison();
+     next_=end;*fence=++seqno_;++submissions_;
+     if(reset)reset_pending_=false;
+     return kIOReturnSuccess;
+ }
++bool NativeAdrenoRing::times(uint32_t fence,uint64_t *handed,uint64_t *began,uint64_t *ended) const
++{
++    if(!attached_ || !stamped() || !fence || fence>seqno_ || seqno_-fence>=32)return false;
++    const volatile uint32_t *at=fence_+(StampOffset+16*(fence&31))/4;
++    *handed=doorbell_[fence&31];
++    *began=(uint64_t)at[1]<<32|at[0];*ended=(uint64_t)at[3]<<32|at[2];
++    return *ended>=*began && *began && *handed;
++}
+ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
+     const NativeAdrenoRingClock *clock,uint32_t timeout_us,uint32_t *observed)
+ {
+--- a/NativeAdrenoRing.h
++++ b/NativeAdrenoRing.h
+@@ -50,6 +50,8 @@
+     size_t ring_bytes_=0,fence_bytes_=0;
+     uint64_t ring_iova_=0,fence_iova_=0;
+     uint32_t next_=0,rptr_shadow_=0,seqno_=0,completed_=0,submissions_=0;
++    uint64_t doorbell_[32]={};   /* the always-on counter when each of the last submissions was handed to the CP */
++    bool stamped() const {return a6xx_ && fence_bytes_>=StampOffset+32*16;}
+     bool attached_=false,poisoned_=false,reset_pending_=false,a6xx_=false;
+     IOReturn poison();
+     IOReturn readRptr(uint32_t *);
+@@ -96,6 +98,11 @@
+      * this ring issued are accepted. Never writes a register. */
+     NativeAdrenoRingFence observeFence(uint32_t fence,const NativeAdrenoRingClock *,
+         uint32_t timeout_us,uint32_t *observed);
++    /* A6XX: when a completed submission was handed over, when the CP began it and when its last work was done, in ticks of the
++     * always-on counter (19.2 MHz). The start is CP_REG_TO_MEM of the counter as drm/msm's get_stats_counter() writes it, the end an
++     * RB_DONE_TS event that stores the counter itself. False without stamps, or when a later submission reused the slot. */
++    enum : uint32_t {StampOffset=64};
++    bool times(uint32_t fence,uint64_t *handed,uint64_t *began,uint64_t *ended) const;
+     bool poisoned() const {return poisoned_;}
+     uint32_t outstanding() const {return seqno_-completed_;}
+     uint32_t lastSubmitted() const {return seqno_;}      /* the newest fence number handed out */
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -21,6 +21,15 @@
+ extern "C" {volatile uint32_t native_adreno_fence_wait[8];}
+ /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
+ extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
++/* Where a frame's time goes, in ticks (19.2 MHz), since the start: [0] submissions, [1] checking the write-combined pages, [2] cleaning the
++ * mapped buffers, [3] the TLB, [4] whole submit calls, [5] completions, [6] invalidating the imported buffers after them, [7] jobs with GPU
++ * times, [8] their GPU time, [9] the longest of them, [10] their wait between hand-over and start. The last 16 jobs: fence, first IB bytes,
++ * CPU us of the submit call, us waiting, us on the GPU, us of the completion, queue, buffers. */
++/* Called with each accepted submission before the CP gets it (GpuWatch.inc: `gpu capture`). */
++extern "C" {void (*native_adreno_submit_hook)(NativeAdrenoVm *,uint32_t fence,const NativeAdrenoSubmitBuffer *,size_t)=nullptr;}
++extern "C" uint64_t mach_absolute_time(void);
++extern "C" {volatile uint64_t native_adreno_profile[11];volatile uint32_t native_adreno_jobs[16][8];}
++static void spent(unsigned at,uint64_t since) {native_adreno_profile[at]=native_adreno_profile[at]+(mach_absolute_time()-since);}
+ IOReturn NativeAdrenoSubmit::poison()
+ {
+     poisoned_=true;return kIOReturnIOError;
+@@ -50,7 +59,20 @@
+         if(retired)status=retired;else ++stats_.references_retired;
+     }
+     if(status)return poison();
++    const uint64_t began=mach_absolute_time();
+     if(vm_->acquireImported())return poison();
++    spent(6,began);native_adreno_profile[5]=native_adreno_profile[5]+1;
++    volatile uint32_t *record=native_adreno_jobs[job.fence&15];
++    uint64_t handed=0,start=0,end=0;
++    if(record[0]==job.fence) {
++        record[5]=(uint32_t)((mach_absolute_time()-began)*10/192);
++        if(ring_->times(job.fence,&handed,&start,&end)) {
++            native_adreno_profile[7]=native_adreno_profile[7]+1;native_adreno_profile[8]=native_adreno_profile[8]+(end-start);
++            if(end-start>native_adreno_profile[9])native_adreno_profile[9]=end-start;
++            if(start>handed)native_adreno_profile[10]=native_adreno_profile[10]+(start-handed);
++            record[3]=start>handed?(uint32_t)((start-handed)*10/192):0;record[4]=(uint32_t)((end-start)*10/192);
++        }
++    }
+     job={};return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoSubmit::detach()
+@@ -75,6 +97,7 @@
+ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,
+     uint32_t queue,uint32_t *fence)
+ {
++    const uint64_t called=mach_absolute_time();
+     if(!fence)return kIOReturnBadArgument;*fence=0;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     if(!buffers || !count || count>SubmitMaxBuffers)return kIOReturnBadArgument;
+@@ -134,7 +157,9 @@
+         /* int-100: the dirty IB page was back at XNU's default (cacheable) attribute. Write-combine every such page again first; the
+          * pmap writes its lines back on the way, so the audit below should then find none. */
+         uint32_t reset=0;
++        const uint64_t began=mach_absolute_time();
+         IOReturn audited=vm_->reassertWriteCombined(&reset);
++        spent(1,began);
+         native_adreno_wc_audit[5]=native_adreno_wc_audit[5]+reset;
+         uint32_t lines=0,dirty=0,stale=0;size_t budget=SubmitAuditBytes;
+         /* The re-assertion above is the correction and runs every time; the audit only detects, and found no dirty line in int-141's
+@@ -159,7 +184,9 @@
+         }
+     }
+     (void)vm_->sampleWord(buffers[0].iova,&cached,&before);
++    uint64_t phase=mach_absolute_time();
+     IOReturn status=vm_->publishMapped();
++    spent(2,phase);
+     if(!status) {
+         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
+         native_adreno_coherence[0]=native_adreno_coherence[0]+1;
+@@ -170,7 +197,9 @@
+             }
+             native_adreno_coherence[4]=native_adreno_coherence[4]+1;
+         }
++        phase=mach_absolute_time();
+         status=vm_->invalidateTlb();
++        spent(3,phase);
+     }
+     if(status) {
+         for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
+@@ -184,6 +213,7 @@
+         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
+         native_adreno_ib_log_count=native_adreno_ib_log_count+1;
+     }
++    if(native_adreno_submit_hook)native_adreno_submit_hook(vm_,ring_->lastSubmitted()+1,buffers,count);
+     status=ring_->submitFramed(words,word_count,&value);
+     if(status) {
+         /* A poisoned ring may already have consumed the WPTR write, so the
+@@ -200,6 +230,12 @@
+     for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
+     job->count=handle_count;job->fence=value;job->queue=queue;job->active=true;
+     ++stats_.submissions;
++    spent(4,called);native_adreno_profile[0]=native_adreno_profile[0]+1;
++    {
++        volatile uint32_t *record=native_adreno_jobs[value&15];
++        record[0]=value;record[1]=(uint32_t)buffers[0].bytes;record[2]=(uint32_t)((mach_absolute_time()-called)*10/192);
++        record[3]=record[4]=record[5]=0;record[6]=queue;record[7]=(uint32_t)count;
++    }
+     if(outstanding()>stats_.peak_jobs)stats_.peak_jobs=outstanding();
+     *fence=value;
+     return kIOReturnSuccess;
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -57,7 +57,7 @@
+ void NativeAdrenoUserClient::clear(Entry &entry)
+ {
+     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
+-    entry.mapped_state=false;entry.unreleasable=false;entry.metadata_bytes=0;
++    entry.mapped_state=false;entry.unreleasable=false;entry.coherent=false;entry.metadata_bytes=0;
+     entry.token=0;entry.mapping_leases=0;
+ }
+ NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
+@@ -157,7 +157,8 @@
+     if(!open_)return kIOReturnNotReady;
+     const uint64_t limit=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
+     if(!request->bytes || (request->bytes&4095) || request->bytes>limit ||
+-        request->align_log2<12 || request->align_log2>24 || request->contiguous>1)
++        request->align_log2<12 || request->align_log2>24 || request->contiguous>2 ||
++        (request->contiguous==2 && !native_adreno_io_coherent))
+         return kIOReturnBadArgument;
+     Entry *entry=free();
+     if(!entry) {
+@@ -174,16 +175,17 @@
+         if(status && !entry->memory.quarantined() && entry->memory.release()==kIOReturnSuccess)status=kIOReturnUnsupported;
+     }
+     if(status)
+-        status=entry->memory.allocate((size_t)request->bytes,output_bits_,request->contiguous!=0,(size_t)request->bytes,true);
++        status=entry->memory.allocate((size_t)request->bytes,output_bits_,request->contiguous==1,(size_t)request->bytes,request->contiguous!=2);
+     /* User BOs are write-combined for the CPU, as the GPU maps them non-cacheable: no per-submission cache maintenance.
+      * int-147 kept them cacheable under IO coherence and mapped the GPU side write-back: the first Turnip IB executed zeros and the GPU hung
+      * (the kernel's cacheable alias read zeros past the first line too). Turnip maps every BO asking kIOMapWriteCombineCache, the user's
+      * cache bits replace the kernel's (IOUserClient::mapClientMemory64), and XNU's view machinery changes the page attribute to match, so
+-     * the aliases disagreed. A coherent own BO needs a client that asks for a write-back view. */
++     * the aliases disagreed. A coherent own BO needs a client that asks for a write-back view: contiguous==2 is that request.
++     * Every other BO is cleaned once here and belongs to the GPU alone until the client maps it (cpuMap); most never are (textures). */
+     uint32_t failure_phase=2;
+-    if(!status && native_adreno_wc_enabled) {
++    if(!status && request->contiguous!=2 && native_adreno_wc_enabled) {
+         failure_phase=3;
+-        status=entry->memory.makeWriteCombined();
++        status=entry->memory.makeDeviceOnly();
+     }
+     if(status) {
+         /* A failed allocation can leave quarantine behind; never reuse it. */
+@@ -195,7 +197,7 @@
+         return status==kIOReturnUnsupported?kIOReturnUnsupported:status;
+     }
+     entry->used=true;entry->handle=next_handle_++;entry->token=(uint32_t)(entry-entries_)+1;
+-    entry->mapped=0;entry->iova=0;entry->mapped_state=false;
++    entry->mapped=0;entry->iova=0;entry->mapped_state=false;entry->coherent=request->contiguous==2;
+     reply->handle=entry->handle;
+     return kIOReturnSuccess;
+ }
+@@ -241,9 +243,9 @@
+     /* Memory the owner maps read-only could only be pinned for reading: the GPU gets the read half of what was asked. */
+     const unsigned permissions=entry->memory.readOnly()?(request->permissions&~2u):request->permissions;
+     /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
+-     * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay
+-     * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
+-    const bool coherent=entry->memory.imported() && native_adreno_io_coherent;
++     * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. So is a BO allocated
++     * coherent. The GPU's other BOs stay non-cacheable: their CPU view, if any, is write-combined. */
++    const bool coherent=(entry->memory.imported() || entry->coherent) && native_adreno_io_coherent;
+     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
+         coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
+     if(status)return status;
+@@ -335,6 +337,7 @@
+     if(!open_)return kIOReturnNotReady;
+     if(!info_)return kIOReturnUnsupported;
+     *reply=*info_;
++    if(native_adreno_io_coherent)reply->flags|=NativeAdrenoDeviceCachedCoherent;
+     if(window_bytes_){reply->va_start=window_start_;reply->va_size=window_bytes_;}
+     return kIOReturnSuccess;
+ }
+@@ -551,6 +554,7 @@
+     /* An imported BO is the caller's own memory, already mapped where it came from. */
+     if(entry->memory.imported())return kIOReturnUnsupported;
+     if(entry->mapping_leases==UINT32_MAX)return kIOReturnNoResources;
++    if(const IOReturn combined=entry->memory.combineForClient())return combined;
+     ++entry->mapping_leases;
+     reply->token=entry->token;reply->bytes=entry->memory.bytes();
+     return kIOReturnSuccess;
+--- a/NativeAdrenoUserClient.h
++++ b/NativeAdrenoUserClient.h
+@@ -24,6 +24,7 @@
+         bool used=false;
+         bool mapped_state=false;
+         bool unreleasable=false;
++        bool coherent=false;
+         uint32_t metadata_bytes=0;
+         uint32_t token=0;
+         uint32_t mapping_leases=0;

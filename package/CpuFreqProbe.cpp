@@ -158,6 +158,7 @@ unsigned gThermalC, gThermalSteps;
 int gThermalLevel[3] = {-1, -1, -1};
 }
 
+extern "C" const char *zeta_pace_state(void);
 extern "C" void zeta_soc_health(void) {
     if (!gSoc) return;
     char line[256];
@@ -187,6 +188,7 @@ extern "C" void zeta_soc_health(void) {
         n += (unsigned)snprintf(line + n, sizeof(line) - n, " thermal %u C levels %d/%d/%d steps %u", gThermalC, gThermalLevel[0],
                                 gThermalLevel[1], gThermalLevel[2], gThermalSteps);
     IOLog("%s\n", line);
+    IOLog("zeta-pace: %s\n", zeta_pace_state());
 }
 
 // zeta-thermal=<C>: a step governor for the mode 3 votes, the policy the iOS userland does not run here (no thermal daemon;
@@ -219,28 +221,6 @@ void setLevel(unsigned d, int level) {
     if (rd32(w.va, kRegDcvsCtrl) & 1)
         for (unsigned c = 1; c < kDomainCpus[d]; ++c) wr32(w.va, kRegPerfState + c * 4, (uint32_t)level);
 }
-}
-
-extern "C" void zeta_cpufreq_thermal(void) {
-    if (!gThermalC || !gLock) return;
-    const int deci = hottestDeci();
-    if (deci <= -10000) return;
-    IOLockLock(gLock);
-    for (unsigned d = 0; d < 3; ++d) {
-        Window &w = gDomain[d];
-        if (!w.va || w.voted < 0) continue;
-        int &level = gThermalLevel[d];
-        if (level < 0) level = w.voted;
-        int next = level;
-        if (deci > (int)(gThermalC + 5) * 10 && level > floorLevel(w.va)) next = level - 1;
-        else if (deci < (int)(gThermalC - 5) * 10 && level < w.voted) next = level + 1;
-        if (next != level) {
-            setLevel(d, next);
-            level = next;
-            gThermalSteps++;
-        }
-    }
-    IOLockUnlock(gLock);
 }
 
 // zeta-soc bit 16: the PMIC's own record of the last power-off and power-on, logged once at the probe, read-only. A reset that
@@ -312,7 +292,56 @@ void pmicReport() {
 }
 }
 
+#include "ZetaSkin.inc"
+#include "ZetaClock.inc"
+
+// The hottest sensor of the chip in 0.1 C, or -10000 while none answers.
+extern "C" int zeta_hottest_deci(void) {return hottestDeci();}
+
+namespace {
+// The highest level of a domain, up to the voted one, that the surface's temperature allows.
+int skinLevel(unsigned d, const Window &w) {
+    if (gSkin < 0 || gSkinKHz[d] == ~0u) return w.voted;
+    int level = 0;
+    for (int i = 0; i <= w.voted; ++i) if (lutKHz(rd32(w.va, kRegFreqLut + i * 4)) <= gSkinKHz[d]) level = i;
+    return level;
+}
+}
+
+#include "ZetaPace.inc"
+
+extern "C" void zeta_cpufreq_thermal(void) {
+    if (!gThermalC || !gLock) return;
+    const int deci = hottestDeci();
+    if (deci <= -10000) return;
+    // With the surface's temperature known the chip only keeps its own limit, the lowest of the stock ones (lahaina-thermal.dtsi: the
+    // graphics chip's 95, the cores' 108): the surface decides the rest, as in the stock system.
+    const int limit = zeta_skin_milli() < 0 ? (int)gThermalC : 95;
+    IOLockLock(gLock);
+    for (unsigned d = 0; d < 3; ++d) {
+        Window &w = gDomain[d];
+        if (!w.va || w.voted < 0) continue;
+        int &level = gThermalLevel[d];
+        if (level < 0) level = w.voted;
+        int next = level;
+        const int most = skinLevel(d, w);
+        if (deci > (limit + 5) * 10 && level > floorLevel(w.va)) next = level - 1;
+        else if (deci < (limit - 5) * 10 && level < most) next = level + 1;
+        if (next > most) next = most;
+        if (next != level) {
+            // The governor takes what it is allowed at its next step; below that it runs slower already.
+            if (gPaceLevel[d] < 0) setLevel(d, next);
+            else if (gPaceLevel[d] > next || gPaceLevel[d] == level) applyPace(d, next);
+            level = next;
+            gThermalSteps++;
+        }
+    }
+    IOLockUnlock(gLock);
+}
+
 extern "C" void sheng_cpufreq_probe(void) {
+    static bool clocked;
+    if (!clocked) {clocked = true; clockStart();}
     unsigned mode = 0, capMHz = 0, soc = 0;
     PE_parse_boot_argn("sheng-cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("sheng-cpufreq-cap", &capMHz, sizeof(capMHz));
@@ -322,6 +351,8 @@ extern "C" void sheng_cpufreq_probe(void) {
     if (thermal >= 50 && thermal <= 100) {
         gThermalC = thermal;
         soc |= 1;   // the governor reads tsens0 (and tsens1 when mapped)
+        static bool started;
+        if (!started) {started = true; skinStart();}
     }
     if (soc && !gSoc) {
         for (unsigned t = 0; t < 2; ++t) if (soc & (1U << t)) mapWindow(gTsens[t], kTsensTm[t]);
@@ -341,4 +372,5 @@ extern "C" void sheng_cpufreq_probe(void) {
     if (mode >= 3) mapWindow(gL3, kL3Base);
     gMode = mode;
     sheng_cpufreq_poll();
+    paceStart();
 }

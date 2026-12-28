@@ -1,0 +1,26 @@
+--- a/NativeAdrenoPublish.cpp	2026-12-27 23:25:31.784295728 -0500
++++ b/NativeAdrenoPublish.cpp	2026-12-27 23:25:31.787741440 -0500
+@@ -247,10 +247,6 @@
+         if(gMailboxWords) {
+             memset(const_cast<uint32_t *>(gMailboxWords),0,4096);
+             gMailboxWords[0]=NativeAdrenoMailboxMagic;
+-            if(!gPollerStarted) {
+-                thread_t thread=nullptr;
+-                if(kernel_thread_start(nativeAdrenoMailboxPoller,nullptr,&thread)==KERN_SUCCESS) {thread_deallocate(thread);gPollerStarted=true;}
+-            }
+         }
+         if(gMailboxOwner)gMailboxOwner->release();
+         retain();gMailboxOwner=this;
+@@ -340,6 +336,12 @@
+     }
+     if(type==NativeAdrenoMailboxType) {
+         if(live_ && gMailbox && gMailboxOwner==this) {
++            /* The poller looks every millisecond, so it runs only once somebody has the page. */
++            if(!__atomic_exchange_n(&gPollerStarted,true,__ATOMIC_ACQ_REL)) {
++                thread_t thread=nullptr;
++                if(kernel_thread_start(nativeAdrenoMailboxPoller,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
++                else __atomic_store_n(&gPollerStarted,false,__ATOMIC_RELEASE);
++            }
+             gMailbox->retain();
+             *memory=gMailbox;
+             *options=kIOMapAnywhere;   /* ordinary cached memory: both sides are CPUs, so it is coherent */

@@ -1,23 +1,24 @@
 #!/bin/bash
-# Build the Adreno Metal userland for the Duo 2 on a macOS runner: Turnip (Mesa freedreno Vulkan with the Darwin kernel backend),
+# Build the Adreno Metal userland for the Duo 2, on macOS or (through linux/userland.sh) on Linux: Turnip (Mesa freedreno Vulkan with the Darwin kernel backend),
 # the metal2vulkan bridge and the NativeAdrenoMetal plugin bundle, from UniXNU's own scripts (docs/drivers/native-adreno.md, Build).
 #
 #   ci-gpu-userland.sh UNIXNU_CHECKOUT ZETA_CHECKOUT OUTPUT_DIR
 #
 # The board's submodule patches (package/<module>-*.patch, in name order) are applied to the checkout's submodules, which on the
 # runner are throwaway copies. The Mesa and metal2vulkan sources are fetched at the commits UniXNU pins and patched with its recorded
-# series; nothing proprietary is used: no firmware, no Apple binaries beyond the runner's own SDK.
+# series; nothing proprietary is used: no firmware, no Apple binaries beyond the SDK. The simulated checks (check-*) need macOS.
 set -euo pipefail
 U=$(cd "$1" && pwd)
 Z=$(cd "$2" && pwd)
 OUT=$3
 mkdir -p "$OUT"
+MAC=; [ "$(uname)" != Darwin ] || MAC=1
 
 for module in NativeAdreno NativeMetal NativeMobileDisplay; do
   for patch in "$Z"/package/"$module"-*.patch; do
     [ -f "$patch" ] || continue
     # Kernel side only: the plugin on the phone was built without it.
-    case "$patch" in */NativeAdreno-zzzzzz-cache-batch.patch) continue;; esac
+    case "$patch" in */NativeAdreno-zzzzzz-cache-batch.patch|*/NativeAdreno-zzzzzzz-times.patch) continue;; esac
     patch -p1 --forward -d "$U/drivers/$module" -i "$patch"
   done
 done
@@ -26,24 +27,22 @@ for patch in "$Z"/package/ArmSmmu4K-*.patch; do
   patch -p1 --forward -d "$U/kits/ArmSmmu4K" -i "$patch"
 done
 
-brew install glslang shaderc spirv-tools vulkan-headers llvm bison flex ninja >/dev/null
-# UniXNU names the translator's patches one by one; this board adds one more.
+[ -z "$MAC" ] || brew install glslang shaderc spirv-tools vulkan-headers llvm bison flex ninja >/dev/null
+# UniXNU names the translator's patches one by one; this board adds its own.
 python3 - "$U/scripts/build-native-metal-bridge.py" <<'PYSERIES'
 import pathlib,sys
 p=pathlib.Path(sys.argv[1]);t=p.read_text();a="'0017-smaller-pool-blocks.patch'"
 assert t.count(a)==1
-p.write_text(t.replace(a,a+", '0018-program-scope-bindings.patch'"))
+p.write_text(t.replace(a,a+", '0018-program-scope-bindings.patch', '0019-turn-surfaces-in-place.patch', '0020-adreno-660-facts.patch'"))
 PYSERIES
-LLVM=$(brew --prefix llvm)
-export PATH="$LLVM/bin:$PATH"
+[ -z "$MAC" ] || export PATH="$(brew --prefix llvm)/bin:$PATH"
 
 # Mesa's build tools: meson, mako and friends in .cache/mesa-venv; bison 3.8 and flex in .cache/mesa-tools/bin
 # (build-turnip-darwin.py puts both first on PATH).
 python3 -m venv "$U/.cache/mesa-venv"
 "$U/.cache/mesa-venv/bin/pip" install -q meson mako pyyaml packaging ply
 mkdir -p "$U/.cache/mesa-tools/bin"
-ln -sf "$(brew --prefix bison)/bin/bison" "$U/.cache/mesa-tools/bin/bison"
-ln -sf "$(brew --prefix flex)/bin/flex" "$U/.cache/mesa-tools/bin/flex"
+for tool in bison flex; do ln -sf "$(if [ -n "$MAC" ]; then echo "$(brew --prefix $tool)/bin/$tool"; else command -v $tool; fi)" "$U/.cache/mesa-tools/bin/$tool"; done
 
 pin() {  # pin JSON KEY.PATH
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))
@@ -63,6 +62,14 @@ fetch() {  # fetch DIR REPOSITORY COMMIT
 }
 
 MESA_PINS=$U/scripts/data/adreno-compiler-inputs.json
+# This board's Mesa patches go after UniXNU's.
+cp "$Z"/patches/mesa/*.patch "$U/patches/mesa/"
+python3 - "$MESA_PINS" "$Z"/patches/mesa/*.patch <<'PYMESAPINS'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]);d=json.loads(p.read_text())
+d['patches']+=[n for n in ('patches/mesa/'+pathlib.Path(a).name for a in sys.argv[2:]) if n not in d['patches']]
+p.write_text(json.dumps(d,indent=2)+'\n')
+PYMESAPINS
 # Reuse only a completely verified patched source tree. Keeping source mtimes
 # lets Ninja reuse compiled Mesa rather than rebuilding it on every CI retry.
 if [ "$(git -C "$U/.cache/mesa-work" rev-parse HEAD 2>/dev/null || true)" = "$(pin "$MESA_PINS" mesa.commit)" ] &&
@@ -101,10 +108,11 @@ if [ "$(git -C "$M2V_DIR" rev-parse HEAD 2>/dev/null || true)" != "$M2V_COMMIT" 
 fi
 printf '%s\n' "$M2V_SERIES" > "$M2V_MARKER"
 
+cd "$U"
+if [ -n "$MAC" ]; then
 HOST_RUST_TARGET=$(python3 -c 'import platform; print({"arm64":"aarch64-apple-darwin","x86_64":"x86_64-apple-darwin"}[platform.machine()])')
 rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios --target "$HOST_RUST_TARGET"
 
-cd "$U"
 python3 scripts/check-turnip-submit-backpressure.py --output build/zeta-submit-pressure
 python3 scripts/build-turnip-darwin.py --target host
 python3 scripts/build-turnip-darwin.py --target ios
@@ -120,8 +128,15 @@ python3 "$Z/scripts/check-zeta-surface-planes.py" "$U"
 python3 "$Z/scripts/check-zeta-blit-subresources.py" "$U"
 python3 "$Z/scripts/check-zeta-msaa-resolve.py" "$U"
 python3 scripts/build-adreno-metal-plugin.py
+else
+  python3 scripts/build-turnip-darwin.py --target ios
+  # The recording of Turnip's first job is made by the simulation; the plugin does without it.
+  sed -i "/gen-turnip-replay.py'/d" scripts/build-adreno-metal-plugin.py
+  python3 scripts/build-adreno-metal-plugin.py
+fi
 
 cp -R build/adreno-metal-plugin/. "$OUT/"
+if [ -n "$MAC" ]; then
 cp build/zeta-heap-aliasing/host.log "$OUT/heap-aliasing-host.log"
 cp build/zeta-heap-aliasing/negative-control.log "$OUT/heap-aliasing-negative-control.log"
 cp build/zeta-display-cache/*.log "$OUT/"
@@ -132,6 +147,7 @@ cp build/zeta-msaa-resolve/host.log "$OUT/msaa-resolve-host.log"
 cp build/zeta-msaa-resolve/negative-control.log "$OUT/msaa-resolve-negative-control.log"
 cp build/zeta-submit-pressure/fixed.log "$OUT/submit-pressure-host.log"
 cp build/zeta-submit-pressure/old.log "$OUT/submit-pressure-negative-control.log"
+fi
 # Carry the board's verified discovery policy with every later GPU build. Image
 # preparation consumes this snapshot rather than silently inheriting an old seed.
 python3 - "$Z/package/graphics-userland-profile.json" "$OUT" "$Z" "$U" <<'PYPROFILE'
@@ -145,7 +161,7 @@ assert all(name and not any(c.isspace() for c in name) for name in clients)
 revision=lambda path:subprocess.check_output(['git','-C',path,'rev-parse','HEAD'],text=True).strip()
 (out/'build-run.json').write_text(json.dumps({
     'run':os.environ.get('GITHUB_RUN_ID'), 'device_source':revision(sys.argv[3]),
-    'unixnu_source':revision(sys.argv[4]), 'result':'build-and-host-controls-passed'
+    'unixnu_source':revision(sys.argv[4]), 'result':'build-and-host-controls-passed' if sys.platform=='darwin' else 'built'
 },indent=2)+'\n')
 PYPROFILE
 (cd "$OUT" && find . -type f | sort > files.txt)

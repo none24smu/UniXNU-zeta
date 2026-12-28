@@ -1,0 +1,62 @@
+// What the GPU's own counters count: {select register, event} (Mesa a6xx_perfcntrs.xml). The selects are written once, while the GPU has no
+// work yet (and again after a recovery, whose reset clears them): the stock driver writes the SP/TP/HLSQ ones only through the ring
+// (kgsl adreno_perfcounter.c), and a write from the CPU while the GPU drew reset the phone. "gpu rd 400 100" reads the counts.
+static const struct {uint16_t reg; uint16_t event;} kCounterSelects[] = {
+    {0xae10, 0},   // SP_BUSY_CYCLES
+    {0xae11, 1},   // SP_ALU_WORKING_CYCLES
+    {0xae12, 2},   // SP_EFU_WORKING_CYCLES
+    {0xae13, 3},   // SP_STALL_CYCLES_VPC
+    {0xae14, 4},   // SP_STALL_CYCLES_TP
+    {0xae15, 5},   // SP_STALL_CYCLES_UCHE
+    {0xae16, 6},   // SP_STALL_CYCLES_RB
+    {0xae17, 7},   // SP_NON_EXECUTION_CYCLES
+    {0xae18, 8},   // SP_WAVE_CONTEXTS
+    {0xae19, 9},   // SP_WAVE_CONTEXT_CYCLES
+    {0xae1a, 10},   // SP_FS_STAGE_WAVE_CYCLES
+    {0xae1b, 11},   // SP_FS_STAGE_WAVE_SAMPLES
+    {0xae1c, 20},   // SP_WAVE_WAIT_CYCLES
+    {0xae1d, 21},   // SP_WAVE_FETCH_CYCLES
+    {0xae1e, 24},   // SP_WAVE_LONG_SYNC_CYCLES
+    {0xae1f, 30},   // SP_GM_LOAD_INSTRUCTIONS
+    {0xae20, 37},   // SP_FS_STAGE_TEX_INSTRUCTIONS
+    {0xae21, 40},   // SP_FS_STAGE_FULL_ALU_INSTRUCTIONS
+    {0xae22, 41},   // SP_FS_STAGE_HALF_ALU_INSTRUCTIONS
+    {0xae23, 44},   // SP_FS_INSTRUCTIONS
+    {0xae24, 56},   // SP_CS_INSTRUCTIONS
+    {0xae25, 51},   // SP_ICL1_REQUESTS
+    {0xae26, 52},   // SP_ICL1_MISSES
+    {0xae27, 69},   // SP_STARVE_CYCLES_HLSQ
+    {0xb610, 0},   // TP_BUSY_CYCLES
+    {0xb611, 1},   // TP_STALL_CYCLES_UCHE
+    {0xb612, 2},   // TP_LATENCY_CYCLES
+    {0xb613, 3},   // TP_LATENCY_TRANS
+    {0xb614, 6},   // TP_L1_CACHELINE_REQUESTS
+    {0xb615, 7},   // TP_L1_CACHELINE_MISSES
+    {0xb616, 8},   // TP_SP_TP_TRANS
+    {0xb617, 10},   // TP_OUTPUT_PIXELS
+    {0x8e10, 0},   // RB_BUSY_CYCLES
+    {0x8e11, 1},   // RB_STALL_CYCLES_HLSQ
+    {0x8e12, 44},   // RB_STALL_CYCLES_CCU
+    {0x8e13, 5},   // RB_STARVE_CYCLES_SP
+    {0x8e14, 22},   // RB_PS_INVOCATIONS
+    {0x8e15, 20},   // RB_BLENDED_FXP_COMPONENTS
+    {0x8e16, 16},   // RB_TOTAL_PASS
+    {0x8e17, 7},   // RB_STARVE_CYCLES_CCU
+    {0xbe10, 0},   // HLSQ_BUSY_CYCLES
+    {0xbe11, 1},   // HLSQ_STALL_CYCLES_UCHE
+    {0xbe12, 2},   // HLSQ_STALL_CYCLES_SP_STATE
+    {0xbe13, 3},   // HLSQ_STALL_CYCLES_SP_FS_STAGE
+    {0xbe14, 4},   // HLSQ_UCHE_LATENCY_CYCLES
+    {0xbe15, 5},   // HLSQ_UCHE_LATENCY_COUNT
+    {0x0e1c, 0},   // UCHE_BUSY_CYCLES
+    {0x0e1d, 1},   // UCHE_STALL_CYCLES_ARBITER
+    {0x0e1e, 2},   // UCHE_VBIF_LATENCY_CYCLES
+    {0x0e1f, 3},   // UCHE_VBIF_LATENCY_SAMPLES
+    {0x8e18, 0},   // CCU_BUSY_CYCLES
+    {0x8e19, 1},   // CCU_STALL_CYCLES_RB_DEPTH_RETURN
+    {0x8e1a, 2},   // CCU_STALL_CYCLES_RB_COLOR_RETURN
+    {0x8e1b, 3},   // CCU_STARVE_CYCLES_FLAG_RETURN
+    {0x8e1c, 4},   // CCU_DEPTH_BLOCKS
+    {0x9e34, 0},   // PC_BUSY_CYCLES
+    {0x9604, 0},   // VPC_BUSY_CYCLES
+};

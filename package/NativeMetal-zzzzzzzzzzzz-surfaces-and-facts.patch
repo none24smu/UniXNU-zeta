@@ -1,0 +1,315 @@
+--- a/bridge/patches/0019-turn-surfaces-in-place.patch
++++ b/bridge/patches/0019-turn-surfaces-in-place.patch
+@@ -0,0 +1,244 @@
++Rotated surfaces: read and write the surface's own rows, without staging copies; linear textures answer the 64 bytes this GPU copies whole rows at.
++
++diff --git a/crates/metal2vulkan-runtime/src/buffer_texture.rs b/crates/metal2vulkan-runtime/src/buffer_texture.rs
++index 2872bb7b8..eab410841 100644
++--- a/crates/metal2vulkan-runtime/src/buffer_texture.rs
+++++ b/crates/metal2vulkan-runtime/src/buffer_texture.rs
++@@ -968,6 +968,7 @@ impl Texels {
++             texel_bytes: self.texel_bytes,
++             row_pitch: layout.row_pitch,
++             span: layout.end() - layout.offset,
+++            plane: (buffer, at),
++         };
++         let hazard = self.options.hazard_tracking_mode()?;
++         let turn = Box::new(RotatedCopies::new(
++diff --git a/crates/metal2vulkan-runtime/src/linear_plan.rs b/crates/metal2vulkan-runtime/src/linear_plan.rs
++index acf8ae7f4..c363950bb 100644
++--- a/crates/metal2vulkan-runtime/src/linear_plan.rs
+++++ b/crates/metal2vulkan-runtime/src/linear_plan.rs
++@@ -227,6 +227,11 @@ pub(super) fn is_linear(pf: PixelFormat) -> bool {
++     pf != P::Invalid && !compressed && !is_depth_stencil(pf)
++ }
++ 
+++/// The alignment the device's queries answer: a texture is taken at [`LINEAR_ALIGNMENT`], and one
+++/// whose rows lie at multiples of 64 bytes is copied in one piece on a GPU whose copy engine
+++/// wants that (an Adreno's; row by row otherwise, at a fraction of the speed).
+++pub(super) const ANSWERED_ALIGNMENT: u64 = 64;
+++
++ /// Whether a buffer can back a texture of `pf` ([`is_linear`]), or why not.
++ fn backed(pf: PixelFormat) -> Result<(), BufferTextureProblem> {
++     if is_linear(pf) {
++@@ -236,7 +241,7 @@ fn backed(pf: PixelFormat) -> Result<(), BufferTextureProblem> {
++     }
++ }
++ 
++-/// `pf`'s alignment in a buffer ([`LINEAR_ALIGNMENT`]) on a device answering at `level`, or why
+++/// `pf`'s alignment in a buffer ([`ANSWERED_ALIGNMENT`]) on a device answering at `level`, or why
++ /// no buffer can back it: also a format the level describes none of
++ /// ([`MetalLevel::describes`]), whose alignment queries Metal asserts on (EVs XRR2-pla1-m4 and
++ /// XRR2-pla1-m3).
++@@ -247,7 +252,7 @@ pub(super) fn linear_alignment(
++     if !level.describes(pf) {
++         return Err(BufferTextureProblem::NotLinear { pixel_format: pf });
++     }
++-    backed(pf).map(|()| LINEAR_ALIGNMENT)
+++    backed(pf).map(|()| ANSWERED_ALIGNMENT)
++ }
++ 
++ /// The Metal call that makes a texture over a buffer.
++diff --git a/crates/metal2vulkan-runtime/src/private_properties.rs b/crates/metal2vulkan-runtime/src/private_properties.rs
++index 291a247c5..c34a47733 100644
++--- a/crates/metal2vulkan-runtime/src/private_properties.rs
+++++ b/crates/metal2vulkan-runtime/src/private_properties.rs
++@@ -35,7 +35,7 @@ use crate::families::{
++     FamilyRow, FeatureRow, FormatCapabilities, FormatCapability, GpuFamily, LimitRow, Refusal,
++     RowAudit, RowState,
++ };
++-use crate::linear_plan::LINEAR_ALIGNMENT;
+++use crate::linear_plan::ANSWERED_ALIGNMENT;
++ use crate::metal_level::MetalLevel;
++ use crate::render_state::MAX_VIEWPORTS;
++ use crate::texture_descriptor::{largest_side, MAX_ARRAY_LENGTH};
++@@ -619,7 +619,7 @@ impl Answers<'_> {
++             C::DeviceLinearTextureAlignmentBytes
++             | C::LinearTextureAlignmentBytes
++             | C::IosurfaceTextureAlignmentBytes
++-            | C::IosurfaceReadOnlyTextureAlignmentBytes => LINEAR_ALIGNMENT,
+++            | C::IosurfaceReadOnlyTextureAlignmentBytes => ANSWERED_ALIGNMENT,
++             C::MaxVertexBuffers
++             | C::MaxFragmentBuffers
++             | C::MaxComputeBuffers
++diff --git a/crates/metal2vulkan-runtime/src/rotated.rs b/crates/metal2vulkan-runtime/src/rotated.rs
++index 22af3ce34..902534bf1 100644
++--- a/crates/metal2vulkan-runtime/src/rotated.rs
+++++ b/crates/metal2vulkan-runtime/src/rotated.rs
++@@ -34,7 +34,8 @@
++ //!   load's (`clear_reach.rs`).
++ //! - **The copies** ([`RotatedCopies`]): the shadow framework's (`shadow.rs`), the plane's bytes
++ //!   the truth and the frame's image the shadow. Into the image: the bytes from the plane's first
++-//!   texel to its last into a staging buffer, the rotation kernel (`bind::rotate_texels_module`)
+++//!   texel to its last into a staging buffer (left out where the kernel's sets can bind the plane
+++//!   itself, its rows then written in place), the rotation kernel (`bind::rotate_texels_module`)
++ //!   turning them into a tight buffer of the frame's texels, and that buffer into the image. Back:
++ //!   the image into the tight buffer, the kernel turning it into the staging buffer, and each of
++ //!   its rows into the plane, so the bytes between rows stay. Each step is ordered after the one
++@@ -121,8 +122,14 @@ pub(super) struct Frame {
++     pub(super) texel_bytes: u64,
++     pub(super) row_pitch: u64,
++     pub(super) span: u64,
+++    /// The plane's `VkBuffer` and where its first texel lies in it.
+++    pub(super) plane: (vk::Buffer, u64),
++ }
++ 
+++/// The rows of the tight buffer lie at multiples of this many bytes: a GPU whose copy engine
+++/// wants aligned rows (an Adreno's) copies the image in one piece, and row by row otherwise.
+++const ROW_ALIGNMENT: u64 = 64;
+++
++ /// One direction of the kernel's moves: its shape, where it lies in the shape buffer, and the
++ /// dispatch's workgroups.
++ struct Move {
++@@ -153,6 +160,9 @@ pub(super) struct RotatedCopies {
++     apart: bool,
++     kernel: OwnedKernel,
++     sets: OwnedSets,
+++    /// The plane's `VkBuffer`, where the last two sets bind it in the staging buffer's place
+++    /// ([`Frame::plane`]): the kernel then reads and writes the plane's own bytes.
+++    plane: Option<vk::Buffer>,
++ }
++ 
++ impl RotatedCopies {
++@@ -173,9 +183,10 @@ impl RotatedCopies {
++             texel_bytes,
++             row_pitch,
++             span,
+++            plane,
++         } = frame;
++         let [stored_width, stored_height] = stored_extent(rotation, [width, height]);
++-        let tight_pitch = u64::from(width) * texel_bytes;
+++        let tight_pitch = (u64::from(width) * texel_bytes).next_multiple_of(ROW_ALIGNMENT);
++         let tight_bytes = (tight_pitch * u64::from(height)).next_multiple_of(4);
++         let staged_bytes = span.next_multiple_of(4);
++         let limits = &device.properties().description.limits;
++@@ -242,25 +253,36 @@ impl RotatedCopies {
++         let shape_bytes = 4 * u64::from(RotateTexelsModule::SHAPE_WORDS);
++         let kernel = device.owned_kernel(OwnedModule::RotateTexels)?;
++         // Each set binds the source, the destination and the shape, in binding order.
++-        let sets = OwnedSets::write(
++-            device,
++-            &kernel,
++-            &[
+++        let pair = |raw: vk::Buffer, at: u64| {
+++            [
++                 vec![
++-                    (staging_raw, staging_at, staged_bytes),
+++                    (raw, at, staged_bytes),
++                     (tight_raw, tight_at, tight_bytes),
++                     (shapes_raw, moves[0].at, shape_bytes),
++                 ],
++                 vec![
++                     (tight_raw, tight_at, tight_bytes),
++-                    (staging_raw, staging_at, staged_bytes),
+++                    (raw, at, staged_bytes),
++                     (shapes_raw, moves[1].at, shape_bytes),
++                 ],
++-            ],
++-        )?;
+++            ]
+++        };
+++        // The plane's own bytes, where a set can bind them and the kernel writes whole words of
+++        // texels only (the bytes between rows stay).
+++        let direct = texel_bytes.is_multiple_of(4)
+++            && span == staged_bytes
+++            && row_pitch >= u64::from(stored_width) * texel_bytes
+++            && plane
+++                .1
+++                .is_multiple_of(limits.min_storage_buffer_offset_alignment.max(4));
+++        let mut ranges = pair(staging_raw, staging_at).to_vec();
+++        if direct {
+++            ranges.extend(pair(plane.0, plane.1));
+++        }
+++        let sets = OwnedSets::write(device, &kernel, &ranges)?;
++         let regions = [vk::BufferImageCopy {
++             buffer_offset: tight_at,
++-            buffer_row_length: 0,
+++            buffer_row_length: narrow(tight_pitch / texel_bytes)?,
++             buffer_image_height: 0,
++             image_subresource: vk::ImageSubresourceLayers {
++                 aspect_mask: vk::ImageAspectFlags::COLOR,
++@@ -286,6 +308,7 @@ impl RotatedCopies {
++             apart: loads_apart(rotation, [width, height]),
++             kernel,
++             sets,
+++            plane: direct.then_some(plane.0),
++         })
++     }
++ 
++@@ -311,10 +334,17 @@ impl RotatedCopies {
++         turn: Turn,
++     ) {
++         let into = turn != Turn::Store;
+++        // A plane a rebind moved is copied through the staging buffer.
+++        let direct = self.plane == Some(bytes);
+++        let first = if direct { 2 } else { 0 };
++         let (step, shape, set) = match turn {
++-            Turn::Load => (&self.moves[0], &self.moves[0].shape, self.sets.sets[0]),
++-            Turn::Keep => (&self.moves[0], &self.keep, self.sets.sets[0]),
++-            Turn::Store => (&self.moves[1], &self.moves[1].shape, self.sets.sets[1]),
+++            Turn::Load => (&self.moves[0], &self.moves[0].shape, self.sets.sets[first]),
+++            Turn::Keep => (&self.moves[0], &self.keep, self.sets.sets[first]),
+++            Turn::Store => (
+++                &self.moves[1],
+++                &self.moves[1].shape,
+++                self.sets.sets[first + 1],
+++            ),
++         };
++         let general = vk::ImageLayout::GENERAL;
++         // SAFETY: the caller's contract; the copies lie in the buffers and the image (planned
++@@ -323,7 +353,9 @@ impl RotatedCopies {
++         unsafe {
++             Barrier::everything().record(device, command_buffer);
++             if into {
++-                device.cmd_copy_buffer(command_buffer, bytes, staging.raw(), &[staging.into]);
+++                if !direct {
+++                    device.cmd_copy_buffer(command_buffer, bytes, staging.raw(), &[staging.into]);
+++                }
++             } else {
++                 device.cmd_copy_image_to_buffer(
++                     command_buffer,
++@@ -358,7 +390,7 @@ impl RotatedCopies {
++                     general,
++                     &self.regions,
++                 );
++-            } else {
+++            } else if !direct {
++                 device.cmd_copy_buffer(command_buffer, staging.raw(), bytes, &staging.back);
++             }
++         }
++diff --git a/crates/metal2vulkan/src/bind/rotate_texels.rs b/crates/metal2vulkan/src/bind/rotate_texels.rs
++index 8db5185e5..08f16ed44 100644
++--- a/crates/metal2vulkan/src/bind/rotate_texels.rs
+++++ b/crates/metal2vulkan/src/bind/rotate_texels.rs
++@@ -31,7 +31,7 @@
++ //! `c % texel_bytes` of the source texel `(m00 x + m01 y + m02, m10 x + m11 y + m12)`, which lies
++ //! at byte `sy · source_pitch + sx · texel_bytes` of the source. Outside, it is 0: the bytes past
++ //! a row's texels, which no consumer copies on. Where `texel_bytes` is a multiple of 4, a word is
++-//! a whole word of one texel, moved as one.
+++//! a whole word of one texel, moved as one, and the bytes past a row's texels are not written.
++ //!
++ //! The consumer keeps every source texel the map names inside the source binding, each binding
++ //! within `maxStorageBufferRange`, and the grid within `maxComputeWorkGroupCount`.
++@@ -260,8 +260,12 @@ fn typed_module() -> BResult<TypedModule> {
++             let (inside, word, _) = source_of(f, s, first)?;
++             let p = f.access_chain(source, &[zero, word])?;
++             let v = f.load(p, MemAccess::default())?;
++-            let v = f.select(inside, v, zero)?;
++-            f.store(at_word, v, MemAccess::default())?;
+++            // The bytes past a row's texels stay: the destination may be the texture's own bytes.
+++            let store: ArmFn<'_, ()> = Box::new(move |f, _| {
+++                f.store(at_word, v, MemAccess::default())?;
+++                Ok(ArmEnd::FallThrough(Vec::new()))
+++            });
+++            f.if_(&mut (), inside, store, None)?;
++             Ok(ArmEnd::FallThrough(Vec::new()))
++         });
++         // Each byte from its texel's.
+--- a/bridge/patches/0020-adreno-660-facts.patch
++++ b/bridge/patches/0020-adreno-660-facts.patch
+@@ -0,0 +1,41 @@
++The facts measured on Turnip and the Adreno 660.
++
++diff --git a/crates/metal2vulkan/src/device/driver_facts.rs b/crates/metal2vulkan/src/device/driver_facts.rs
++index 7ab051144..8fa383cf6 100644
++--- a/crates/metal2vulkan/src/device/driver_facts.rs
+++++ b/crates/metal2vulkan/src/device/driver_facts.rs
++@@ -389,6 +389,8 @@ pub(crate) fn among<F: Copy + Ord>(
++ /// its rows, or on another vendor's GPU (or another GPU than a row's), is unmeasured: the profile
++ /// then takes each one's conservative route (`derive.rs`).
++ pub(crate) const DEVIATIONS: &[Measured<DriverDeviation>] = &[
+++    turnip_2620_devel(DriverDeviation::MetalFloatDenormals),
+++    turnip_2620_devel(DriverDeviation::MetalHalfQuantize),
++     moltenvk_141(DriverDeviation::SimdgroupLockstep),
++     moltenvk_141(DriverDeviation::MetalFloatFunctions),
++     moltenvk_141(DriverDeviation::MetalCanonicalNans),
++@@ -732,6 +734,25 @@ const fn mesa_2624(
++     }
++ }
++ 
+++/// Qualcomm's `vendorID`.
+++const QUALCOMM_VENDOR_ID: u32 = 0x5143;
+++
+++/// The `deviceID` of the Adreno 660 (its chip ID as Turnip reports it).
+++const ADRENO_660: u32 = 0x0606_0001;
+++
+++/// The row of `fact` measured on Turnip, Mesa 26.2.0-devel (85fda3b364, whose `driverVersion` is 26.1.99), on the Adreno 660 under iOS: the lanes of
+++/// `runtime_lane::driver_deviations` with the fact taken, 0 words off the Metal rows of the M3 Max.
+++const fn turnip_2620_devel(fact: DriverDeviation) -> Measured<DriverDeviation> {
+++    Measured {
+++        fact,
+++        driver: DriverId::MESA_TURNIP,
+++        vendor: Some(QUALCOMM_VENDOR_ID),
+++        device: Some(ADRENO_660),
+++        first: mesa(26, 1, 99),
+++        last: mesa(26, 1, 99),
+++    }
+++}
+++
++ /// The `deviceID` MoltenVK 1.4.1 reports for an Apple GPU of the Apple9 family under macOS 26.7:
++ /// the Apple M3 Max's identity where its facts were measured, before its macOS 27 capture. On an
++ /// Apple GPU MoltenVK's `deviceID` is not the GPU's: it is the macOS version and the GPU's highest
+--- a/GpuScanoutPresenter.h
++++ b/GpuScanoutPresenter.h
+@@ -48,8 +48,10 @@
+         id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+         id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
+         if (!blit) return kNoResource;
+-        if (frame.stride == scanout_.stride) {
+-            // Equal pitch: the rows are one contiguous run.
++        const size_t pitch = [device_ minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
++        if (frame.stride == scanout_.stride && frame.stride % pitch) {
++            // Equal pitch: the rows are one contiguous run. Only without a texture: Turnip copies a buffer as rows of single bytes, one row
++            // high, which this GPU does at half a byte per clock (81 ms a frame on the Adreno 660).
+             [blit copyFromBuffer:source sourceOffset:0 toBuffer:target_ destinationOffset:0 size:frame.stride * (frame.height - 1) + row];
+         } else {
+             // A linear texture over the surface pages reads them with the surface's pitch and writes the scanout's pitch.
+@@ -57,7 +59,7 @@
+                                                                                        height:frame.height mipmapped:NO];
+             d.storageMode = MTLStorageModeShared;
+             d.usage = MTLTextureUsageShaderRead;
+-            if (frame.stride % [device_ minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm]) {
++            if (frame.stride % pitch) {
+                 for (uint32_t y = 0; y < frame.height; ++y)
+                     [blit copyFromBuffer:source sourceOffset:y * frame.stride toBuffer:target_ destinationOffset:y * scanout_.stride size:row];
+             } else {

@@ -1,0 +1,213 @@
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -5,6 +5,9 @@
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOLib.h>
+ #include <kern/task.h>
++#include <string.h>
++extern "C" uintptr_t ml_io_map_wcomb(uintptr_t physical,uintptr_t bytes);
++extern "C" uint64_t gPhysBase,gPhysSize;   /* the DRAM the kernel manages */
+ 
+ static bool outputWidth(unsigned bits)
+ {return bits==32 || bits==36 || bits==40 || bits==42 || bits==44 || bits==48;}
+@@ -17,39 +20,68 @@
+ extern "C" {volatile uint32_t native_adreno_pool_wc;}   /* [0] pool MiB, [1] BOs from the pool, [2] fell back, [3] MiB in use, [4] peak MiB, [5] scattered BOs, [6] their spans, [7] import spans */
+ namespace {
+ struct PoolExtent {size_t offset,bytes;};
++/* Free stretches between live BOs: at most one more than there are BOs (each client holds up to 8192, a few hundred in use). */
++constexpr unsigned kPoolExtents=8192;
++/* A BO of 64 KiB and more starts at a 64 KiB boundary, so that 16 leaves in a row can be one entry of the SMMU's TLB. */
++constexpr size_t kPoolBlock=65536;
+ struct Pool {
+     IOBufferMemoryDescriptor *descriptor=nullptr;
+     unsigned char *virt=nullptr;uint64_t physical=0;size_t bytes=0,used=0,peak=0;
+-    PoolExtent free[512];unsigned count=0;
++    PoolExtent *free=nullptr;unsigned count=0;
+     bool write_combined=false;
+ } pool;
++bool poolStart(IOBufferMemoryDescriptor *descriptor,unsigned char *virt,uint64_t physical,size_t bytes) {
++    if(!pool.free)pool.free=IONewData(PoolExtent,kPoolExtents);
++    if(!pool.free)return false;
++    pool.descriptor=descriptor;pool.virt=virt;pool.physical=physical;pool.bytes=bytes;pool.used=pool.peak=0;
++    pool.free[0]={0,bytes};pool.count=1;
++    native_adreno_pool_stats[0]=(uint32_t)(bytes>>20);
++    return true;
++}
++void poolCount() {
++    if(pool.used>pool.peak)pool.peak=pool.used;
++    native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);native_adreno_pool_stats[4]=(uint32_t)(pool.peak>>20);
++}
++/* The smallest free stretch that holds it: a large BO from the first 64 KiB boundary in it, a small one from its end, so that the small ones
++ * do not break the boundaries up. */
+ bool poolTake(size_t bytes,size_t *offset) {
+-    int best=-1;
+-    for(unsigned i=0;i<pool.count;++i)if(pool.free[i].bytes>=bytes && (best<0 || pool.free[i].bytes<pool.free[best].bytes))best=(int)i;
++    const bool large=bytes>=kPoolBlock;
++    int best=-1;size_t start=0;
++    for(unsigned i=0;i<pool.count;++i) {
++        const PoolExtent &e=pool.free[i];
++        if(e.bytes<bytes || (best>=0 && e.bytes>=pool.free[best].bytes))continue;
++        const size_t at=large?(e.offset+kPoolBlock-1)&~(kPoolBlock-1):e.offset+e.bytes-bytes;
++        if(at-e.offset>e.bytes-bytes)continue;
++        best=(int)i;start=at;
++    }
+     if(best<0)return false;
+-    *offset=pool.free[best].offset;
+-    pool.free[best].offset+=bytes;pool.free[best].bytes-=bytes;
+-    if(!pool.free[best].bytes) {for(unsigned i=(unsigned)best;i+1<pool.count;++i)pool.free[i]=pool.free[i+1];--pool.count;}
+-    pool.used+=bytes;if(pool.used>pool.peak)pool.peak=pool.used;
+-    native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);native_adreno_pool_stats[4]=(uint32_t)(pool.peak>>20);
++    PoolExtent &e=pool.free[best];
++    const size_t before=start-e.offset,after=e.bytes-bytes-before;
++    if(before && after) {
++        if(pool.count>=kPoolExtents)return false;
++        memmove(pool.free+best+2,pool.free+best+1,(pool.count-(unsigned)best-1)*sizeof *pool.free);
++        pool.free[best+1]={start+bytes,after};pool.free[best].bytes=before;++pool.count;
++    } else if(before)e.bytes=before;
++    else if(after)e={start+bytes,after};
++    else {memmove(pool.free+best,pool.free+best+1,(pool.count-(unsigned)best-1)*sizeof *pool.free);--pool.count;}
++    *offset=start;pool.used+=bytes;poolCount();
+     return true;
+ }
+ void poolGive(size_t offset,size_t bytes) {
+-    unsigned at=0;while(at<pool.count && pool.free[at].offset<offset)++at;
+-    if(pool.count>=512) {pool.used-=bytes;return;}   /* cannot happen with bounded fragmentation; the extent is lost, not reused */
+-    for(unsigned i=pool.count;i>at;--i)pool.free[i]=pool.free[i-1];
+-    pool.free[at]={offset,bytes};++pool.count;
+-    if(at+1<pool.count && pool.free[at].offset+pool.free[at].bytes==pool.free[at+1].offset) {
+-        pool.free[at].bytes+=pool.free[at+1].bytes;
+-        for(unsigned i=at+1;i+1<pool.count;++i)pool.free[i]=pool.free[i+1];
+-        --pool.count;
+-    }
+-    if(at && pool.free[at-1].offset+pool.free[at-1].bytes==pool.free[at].offset) {
+-        pool.free[at-1].bytes+=pool.free[at].bytes;
+-        for(unsigned i=at;i+1<pool.count;++i)pool.free[i]=pool.free[i+1];
+-        --pool.count;
+-    }
+-    pool.used-=bytes;native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);
++    unsigned low=0,high=pool.count;
++    while(low<high) {const unsigned mid=low+(high-low)/2;if(pool.free[mid].offset<offset)low=mid+1;else high=mid;}
++    const unsigned at=low;
++    const bool joins_before=at && pool.free[at-1].offset+pool.free[at-1].bytes==offset;
++    const bool joins_after=at<pool.count && offset+bytes==pool.free[at].offset;
++    pool.used-=bytes;poolCount();
++    if(joins_before && joins_after) {
++        pool.free[at-1].bytes+=bytes+pool.free[at].bytes;
++        memmove(pool.free+at,pool.free+at+1,(pool.count-at-1)*sizeof *pool.free);--pool.count;
++    } else if(joins_before)pool.free[at-1].bytes+=bytes;
++    else if(joins_after)pool.free[at]={offset,bytes+pool.free[at].bytes};
++    else if(pool.count<kPoolExtents) {
++        memmove(pool.free+at+1,pool.free+at,(pool.count-at)*sizeof *pool.free);pool.free[at]={offset,bytes};++pool.count;
++    }   /* else the stretch is lost, not reused */
+ }
+ }
+ size_t NativeAdrenoMemory::poolBytes() {return pool.bytes;}
+@@ -59,8 +91,8 @@
+  * its pages take the attribute once here and keep it while the pool lives. */
+ IOReturn NativeAdrenoMemory::writeCombinePool()
+ {
+-    if(!pool.descriptor || !pool.virt || !pool.bytes)return kIOReturnNotReady;
+     if(pool.write_combined)return kIOReturnSuccess;
++    if(!pool.descriptor || !pool.virt || !pool.bytes)return kIOReturnNotReady;
+     IOReturn status=NativeAdrenoMaintainOwnedPages(pool.virt,pool.bytes,NativeAdrenoCleanInvalidate);
+     if(status)return status;
+     const NativeAdrenoPhysicalSpan span={0,pool.physical,pool.bytes};
+@@ -70,7 +102,7 @@
+ }
+ IOReturn NativeAdrenoMemory::reservePool(unsigned bits,size_t bytes)
+ {
+-    if(pool.descriptor)return kIOReturnBusy;
++    if(pool.bytes)return kIOReturnBusy;
+     if(!bytes || (bytes&4095) || !outputWidth(bits))return kIOReturnBadArgument;
+     NativeAdrenoCpuState cpu{};
+     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess)return status;
+@@ -89,9 +121,20 @@
+         descriptor->getLength()!=bytes) {
+         (void)descriptor->complete();descriptor->release();return kIOReturnUnsupported;
+     }
+-    pool.descriptor=descriptor;pool.virt=virt;pool.physical=first;pool.bytes=bytes;pool.used=pool.peak=0;
+-    pool.free[0]={0,bytes};pool.count=1;
+-    native_adreno_pool_stats[0]=(uint32_t)(bytes>>20);
++    if(!poolStart(descriptor,virt,first,bytes)) {(void)descriptor->complete();descriptor->release();return kIOReturnNoMemory;}
++    return kIOReturnSuccess;
++}
++/* DRAM the kernel does not manage (the board: what the loader left outside the kernel's own memory), mapped write-combined for good. No page of
++ * it has an attribute to change, nothing else maps it, and the VM keeps its own pages for programs. */
++IOReturn NativeAdrenoMemory::adoptPool(uint64_t physical,size_t bytes)
++{
++    if(pool.bytes)return kIOReturnBusy;
++    if(!physical || !bytes || ((physical|bytes)&(kPoolBlock-1)) || physical>UINT64_MAX-bytes)return kIOReturnBadArgument;
++    if(physical<gPhysBase+gPhysSize && physical+bytes>gPhysBase)return kIOReturnBadArgument;   /* the VM's own pages */
++    unsigned char *virt=reinterpret_cast<unsigned char *>(ml_io_map_wcomb((uintptr_t)physical,bytes));
++    if(!virt)return kIOReturnNoMemory;
++    if(!poolStart(nullptr,virt,physical,bytes))return kIOReturnNoMemory;   /* the mapping is permanent */
++    pool.write_combined=true;
+     return kIOReturnSuccess;
+ }
+ /* A refused allocation, by its step (1 no descriptor, 2 not wired, 3 no span table, 4 pages out of reach): the board notes what memory looked like. */
+@@ -106,7 +149,7 @@
+     NativeAdrenoCpuState cpu{};
+     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess)return status;
+     uint64_t limit=UINT64_C(1)<<bits;
+-    if(pooled && pool.descriptor && bytes<=pool.bytes) {
++    if(pooled && pool.virt && bytes<=pool.bytes) {
+         size_t offset=0;
+         if(poolTake(bytes,&offset)) {
+             const uint64_t physical=pool.physical+offset;
+@@ -167,7 +210,8 @@
+         offset+=length;
+     }
+     if(!unmapped)bzero(mapping_,bytes);
+-    status=maintain(0,bytes,NativeAdrenoClean);
++    /* A caller that gives the pages to the GPU next cleans them there, once (makeDeviceOnly). */
++    status=clean_later_?kIOReturnSuccess:maintain(0,bytes,NativeAdrenoClean);
+     if(status!=kIOReturnSuccess)goto failed;
+     native_adreno_pool_stats[5]=native_adreno_pool_stats[5]+1;native_adreno_pool_stats[6]=native_adreno_pool_stats[6]+(uint32_t)span_count_;
+     return kIOReturnSuccess;
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -44,6 +44,7 @@
+     size_t bytes_=0,span_count_=0,span_capacity_=0;
+     uint32_t device_references_=0;
+     bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false,device_only_=false;
++    bool clean_later_=false;
+     size_t pool_offset_=0;
+     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+     IOReturn maintain(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+@@ -62,11 +63,16 @@
+      * the CPU (writeCombinePool), and the kernel's own objects (SMMU tables, ring, fence and firmware pages) are walked or read by the
+      * CPU through their cacheable mapping (int-153: page tables from the write-combined pool made each map's table update 2.6x slower). */
+     IOReturn allocate(size_t bytes,unsigned output_bits,bool contiguous,size_t byte_budget,bool pooled=false);
++    /* allocate() leaves the cleaning of its pages to the makeDeviceOnly() that follows, or does it itself. */
++    void cleanLater(bool later) {clean_later_=later;}
+     /* One physically contiguous block taken from the VM early (while memory is not yet fragmented) and cut into BOs afterwards: a BO from it is
+      * one span of the GPU's table instead of one per scattered page (int-137: 59474 spans for 332 MiB, the 65536 span capacity ran out,
+      * BoMap failed, the translator answered out of device memory and the compositor fell back to the CPU; each map also walked every span, 167 ms).
+      * allocate(..., pooled=true) uses the pool when one is reserved and has room, else the scattered path. Only the board calls this. */
+     static IOReturn reservePool(unsigned output_bits,size_t bytes);
++    /* The same pool from DRAM the kernel does not manage: [physical, physical+bytes), 64 KiB aligned, outside the kernel's own memory and owned by
++     * the board. Before the first allocation; reservePool and writeCombinePool then have nothing to do. */
++    static IOReturn adoptPool(uint64_t physical,size_t bytes);
+     static size_t poolBytes();
+     /* The whole pool write-combined once, for good: a pooled BO then takes no page-attribute change on allocation or release.
+      * Board only, after reservePool, when user BOs are write-combined. */
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -187,6 +187,8 @@
+     /* The board now has a 131072-span VM. An optional contiguous-first attempt can scan and compact the whole VM under the
+      * shared connection lock before falling back, blocking every GPU client. Ordinary BOs therefore take the existing pool or
+      * scattered path directly. A caller that requires physical contiguity still gets exactly one contiguous attempt. */
++    const bool device_only=request->contiguous!=2 && native_adreno_wc_enabled;
++    entry->memory.cleanLater(device_only);
+     IOReturn status=kIOReturnUnsupported;
+     const bool prefer_contiguous=native_adreno_contiguous_first && request->contiguous==0 && request->bytes>=NativeAdrenoClientContiguousFirstBytes;
+     if(prefer_contiguous) {
+@@ -202,7 +204,7 @@
+      * the aliases disagreed. A coherent own BO needs a client that asks for a write-back view: contiguous==2 is that request.
+      * Every other BO is cleaned once here and belongs to the GPU alone until the client maps it (cpuMap); most never are (textures). */
+     uint32_t failure_phase=2;
+-    if(!status && request->contiguous!=2 && native_adreno_wc_enabled) {
++    if(!status && device_only) {
+         failure_phase=3;
+         status=entry->memory.makeDeviceOnly();
+     }

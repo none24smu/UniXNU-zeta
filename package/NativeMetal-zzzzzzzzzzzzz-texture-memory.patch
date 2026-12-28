@@ -1,0 +1,200 @@
+Pictures in texture memory (newTextureLayoutWithDescriptor:, newTextureWithBytesNoCopy:): iOS keeps compressed pictures this way.
+
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 6db36bb..5c13a52 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -26,6 +26,7 @@
+ #include <dlfcn.h>
+ #include <execinfo.h>
+ #include <mach/mach.h>
++#include "NativeTextureLayout.h"
+ #include "bridge/NativeMetalObjects.h"
+ #include "NativeBridgeMetalFrontend.h"
+ 
+@@ -246,6 +247,9 @@ static void waitForResource(id resource);
+ @property(nonatomic) NSUInteger parentLevel,parentSlice;   // a view's first level and slice in its parent
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;
+ @property(nonatomic,readonly) NSUInteger heapOffset;
++@property(nonatomic,copy) void (^deallocator)(void *,NSUInteger);   // of the memory it was made from (newTextureWithBytesNoCopy:)
++@property(nonatomic) void *wrapped;
++@property(nonatomic) NSUInteger wrappedLength;
+ @end
+ // The bytes of buffers and textures alive in this process (currentAllocatedSize): each is counted when it is made and taken off in dealloc.
+ static std::atomic<uint64_t> gLiveBytes;
+@@ -320,6 +324,40 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+  *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,0};
+  return true;
+ }
++// MTLTextureLayout (Apple SPI): how a texture lies in memory that iOS only hands around, and the copies into it and out of it
++@interface NBTextureLayout : NSObject
++@property(nonatomic,readonly) NBTextureMemory memory;
++@property(nonatomic,readonly) NSUInteger size,alignment;
++@end
++@implementation NBTextureLayout
++- (instancetype)initWithDescriptor:(MTLTextureDescriptor *)d {
++ if(!(self=[super init]))return nil;
++ const MTLTextureType type=d.textureType;const bool cube=type==MTLTextureTypeCube||type==MTLTextureTypeCubeArray;
++ _memory.width=d.width;_memory.height=d.height;_memory.depth=d.depth;_memory.levels=d.mipmapLevelCount;_memory.slices=d.arrayLength*(cube?6:1);
++ if(!nmb_device_format_block(gDevice,d.pixelFormat,_memory.block)||!_memory.valid()||d.sampleCount>1){
++  NBLOG(@"native-metal: texture layout refused: format %lu %lux%lu, %lu levels",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount);return nil;}
++ return self;
++}
++- (NSUInteger)size {return _memory.size();}
++- (NSUInteger)alignment {return NBTextureMemory::kAlignment;}
++- (id<MTLDevice>)device {return gDeviceObject;}
++- (void)initializeTextureMemory:(void *)memory {if(memory)memset(memory,0,_memory.size());}
++- (void)finalizeTextureMemory:(void *)memory {(void)memory;}
++- (void)copy:(void *)memory slice:(NSUInteger)slice level:(NSUInteger)level region:(MTLRegion)r linear:(void *)linear row:(NSUInteger)row image:(NSUInteger)image in:(BOOL)in {
++ const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
++ if(!memory||!linear||!_memory.copy((uint8_t *)memory,slice,level,region,(uint8_t *)linear,row,image,in))
++  NBLOG(@"native-metal: texture memory copy refused: %lux%lu at %lu,%lu level %lu slice %lu, %lu bytes a row",(unsigned long)r.size.width,(unsigned long)r.size.height,(unsigned long)r.origin.x,(unsigned long)r.origin.y,(unsigned long)level,(unsigned long)slice,(unsigned long)row);
++}
++- (void)copyFromLinearBytes:(const void *)bytes linearOffset:(NSUInteger)offset linearBytesPerRow:(NSUInteger)row linearBytesPerImage:(NSUInteger)image
++            toTextureMemory:(void *)memory textureSlice:(NSUInteger)slice textureLevel:(NSUInteger)level textureRegion:(MTLRegion)region {
++ [self copy:memory slice:slice level:level region:region linear:bytes?(uint8_t *)bytes+offset:nullptr row:row image:image in:YES];
++}
++- (void)copyFromTextureMemory:(const void *)memory textureSlice:(NSUInteger)slice textureLevel:(NSUInteger)level textureRegion:(MTLRegion)region
++                toLinearBytes:(void *)bytes linearOffset:(NSUInteger)offset linearBytesPerRow:(NSUInteger)row linearBytesPerImage:(NSUInteger)image {
++ [self copy:(void *)memory slice:slice level:level region:region linear:bytes?(uint8_t *)bytes+offset:nullptr row:row image:image in:NO];
++}
++@end
++
+ @implementation NBTexture
+ NB_ON_METAL_BASE
+ - (id<MTLHeap>)heap {return _parentHeap?:(_parent?[(id)_parent heap]:(_buffer?[(id)_buffer heap]:nil));}
+@@ -332,7 +370,7 @@ NB_ON_METAL_BASE
+ }
+ 
+ - (void)setCounted:(NSUInteger)bytes {gLiveBytes+=bytes;gLiveBytes-=_counted;_counted=bytes;}
+-- (void)dealloc {gLiveBytes-=_counted;nmb_texture_release(_handle);if(_surface)CFRelease(_surface);}
++- (void)dealloc {gLiveBytes-=_counted;nmb_texture_release(_handle);if(_surface)CFRelease(_surface);if(_deallocator)_deallocator(_wrapped,_wrappedLength);}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
+ - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)_descriptor.format;}
+ - (NSUInteger)width {return _descriptor.width;}
+@@ -1732,17 +1770,22 @@ static uint64_t memorySize() {static uint64_t size;if(!size){size_t length=sizeo
+  for(NSUInteger i=0;i<count;i++)if(resources[i])[held addObject:resources[i]];
+  group.resources=held;return group;
+ }
+-// Not made here: a texture over raw memory in Apple's layout, and Apple's texture layout object. Both are refused, with the reason, rather than
+-// answered with a guessed shape.
++// A texture in memory (NativeTextureLayout.h). The memory is copied: the GPU's own order of texels is Turnip's business.
+ - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)d deallocator:(void (^)(void *,NSUInteger))deallocator {
+- (void)bytes;(void)length;(void)d;(void)deallocator;
+- NBLOG(@"native-metal: newTextureWithBytesNoCopy:length:descriptor:deallocator: is not implemented (Apple's texture layout of raw memory is not known)");
+- return nil;
++ NBTextureLayout *layout=bytes&&d?[[NBTextureLayout alloc] initWithDescriptor:d]:nil;
++ if(!layout||layout.size>length){NBLOG(@"native-metal: texture from memory refused: format %lu %lux%lu, %lu bytes of %lu",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)length,(unsigned long)layout.size);return nil;}
++ id<MTLTexture> texture=[(id<MTLDevice>)self newTextureWithDescriptor:d];if(!texture)return nil;
++ const NBTextureMemory m=layout.memory;const uint64_t slice=m.level(m.levels).offset;
++ for(uint64_t i=0;i<m.slices;i++)for(uint64_t j=0;j<m.levels;j++){
++  const NBTextureMemory::Level l=m.level(j);
++  [texture replaceRegion:MTLRegionMake3D(0,0,0,std::max<uint64_t>(m.width>>j,1),std::max<uint64_t>(m.height>>j,1),std::max<uint64_t>(m.depth>>j,1)) mipmapLevel:j slice:i
++               withBytes:(const uint8_t *)bytes+i*slice+l.offset bytesPerRow:l.row bytesPerImage:l.row*l.rows];
++ }
++ NBTexture *made=(NBTexture *)texture;made.wrapped=bytes;made.wrappedLength=length;made.deallocator=deallocator;return texture;
+ }
+ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed {
+- (void)d;(void)backed;
+- NBLOG(@"native-metal: newTextureLayoutWithDescriptor:isHeapOrBufferBacked: is not implemented (Apple's layout object is not known)");
+- return nil;
++ (void)backed;
++ return d?[[NBTextureLayout alloc] initWithDescriptor:d]:nil;
+ }
+ - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {(void)count;return [(id<MTLDevice>)self newCommandQueue];}
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+diff --git a/NativeTextureLayout.h b/NativeTextureLayout.h
+new file mode 100644
+index 0000000..6f32c6c
+--- /dev/null
++++ b/NativeTextureLayout.h
+@@ -0,0 +1,47 @@
++// The memory form of a texture: what newTextureLayoutWithDescriptor: describes, the layout object's copies fill and
++// newTextureWithBytesNoCopy: takes. iOS keeps compressed pictures (asset catalogs, ImageIO, RenderBox) in it, one process fills it and
++// another draws from it, and nobody but the device looks inside. So its order is this device's own: slice by slice, level by level,
++// rows of blocks without gaps, each level on a cache line.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++struct NBTextureMemory {
++ enum : uint64_t { kAlignment=64 };
++ uint64_t block[4];                        // bytes, width, height, depth of a block; {bytes,1,1,1} for a format of texels
++ uint64_t width,height,depth,levels,slices;
++ struct Level { uint64_t offset,row,rows,images; };   // row: bytes of a row of blocks; rows: in an image; images: in the level
++ static uint64_t up(uint64_t n,uint64_t to) {return (n+to-1)/to;}
++ bool valid() const {return block[0]&&block[1]&&block[2]&&block[3]&&width&&height&&depth&&levels&&levels<=16&&slices;}
++ // `offset` counts from the slice's start; level(levels) is where the slice ends
++ Level level(uint64_t wanted) const {
++  Level l={0,0,0,0};
++  for(uint64_t i=0;;i++){
++   l.row=up(std::max<uint64_t>(width>>i,1),block[1])*block[0];l.rows=up(std::max<uint64_t>(height>>i,1),block[2]);l.images=up(std::max<uint64_t>(depth>>i,1),block[3]);
++   if(i==wanted)return l;
++   l.offset+=up(l.row*l.rows*l.images,kAlignment)*kAlignment;
++  }
++ }
++ uint64_t size() const {return level(levels).offset*slices;}
++ // Copies a region (x, y, z, width, height, depth in texels, on block borders) between linear bytes and the memory. A linear row or image of 0
++ // bytes means without gaps. False: the region is not in the texture
++ bool copy(uint8_t *memory,uint64_t slice,uint64_t at,const uint64_t region[6],uint8_t *linear,uint64_t row,uint64_t image,bool in) const {
++  if(!valid()||slice>=slices||at>=levels)return false;
++  const Level l=level(at);uint64_t first[3],count[3];const uint64_t extent[3]={l.row/block[0],l.rows,l.images};
++  for(int i=0;i<3;i++){
++   if(region[i]%block[1+i]||!region[3+i])return false;
++   first[i]=region[i]/block[1+i];count[i]=up(region[3+i],block[1+i]);
++   if(first[i]>=extent[i]||count[i]>extent[i]-first[i])return false;
++  }
++  const uint64_t bytes=count[0]*block[0];
++  if(!row)row=bytes;
++  if(row<bytes&&count[1]>1)return false;
++  if(!image)image=row*count[1];
++  uint8_t *base=memory+slice*level(levels).offset+l.offset+first[0]*block[0];
++  for(uint64_t z=0;z<count[2];z++)for(uint64_t y=0;y<count[1];y++){
++   uint8_t *mine=base+((first[2]+z)*l.rows+first[1]+y)*l.row,*theirs=linear+z*image+y*row;
++   if(in)memcpy(mine,theirs,bytes);else memcpy(theirs,mine,bytes);
++  }
++  return true;
++ }
++};
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index 4b0cfbf..0131de4 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -58,6 +58,7 @@ const char *nmb_device_answer_selector(size_t index, uint32_t *kind /* NMB_ANSWE
+ bool nmb_device_answer(const NmbDevice *, const char *selector, uint64_t arg, uint64_t *out); /* false: no answer, nmb_last_error says why */
+ size_t nmb_device_vendor_name(const NmbDevice *, char *out, size_t size);
+ size_t nmb_device_family_waivers(const NmbDevice *, char *out, size_t size); /* the target families' rows not met, one family per line */
++bool nmb_device_format_block(const NmbDevice *, uint64_t format, uint64_t out[4]); /* bytes, width, height, depth of a block */
+ uint64_t nmb_device_linear_bytes_per_row(const NmbDevice *, uint64_t format, uint64_t width); /* 0: refused */
+ 
+ typedef struct NmbBinaryArchive NmbBinaryArchive;
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index c80b915..43eb221 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -502,6 +502,25 @@ pub unsafe extern "C" fn nmb_device_answer(device: *const NmbDevice, selector: *
+     })
+ }
+ 
++/// The bytes, width, height and depth of a block of `format`; for a format of texels its texel's bytes and 1, 1, 1.
++///
++/// # Safety
++/// `out` holds four words.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_device_format_block(device: *const NmbDevice, format: u64, out: *mut u64) -> bool {
++    guard(false, || {
++        let info = get(device)?.0.pixel_format_info(format);
++        if info.words[0] == 0 {
++            return Err(format!("pixel format {format} has no size"));
++        }
++        // Flags bit 0x400: a format of blocks; the other formats' words behind the first say something else.
++        let block = if info.flags & 0x400 != 0 { info.words } else { [info.words[0], 1, 1, 1] };
++        // SAFETY: the caller's contract.
++        unsafe { std::ptr::copy_nonoverlapping(block.as_ptr(), out, 4) };
++        Ok(true)
++    })
++}
++
+ /// `requiredLinearTextureBytesPerRowForDescriptor:` (Apple SPI): a row of `width` texels of `format` rounded up to the format's
+ /// linear alignment, from the runtime's format description; 0, with the reason, for a format no buffer can back.
+ #[unsafe(no_mangle)]

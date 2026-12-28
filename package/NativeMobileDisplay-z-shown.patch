@@ -1,0 +1,33 @@
+--- a/NativeGOPPresenter.cpp
++++ b/NativeGOPPresenter.cpp
+@@ -23,6 +23,8 @@
+ void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
+ // Provided by the display driver: finishes (status 0) or fails the swap that was offered.
+ void native_legacy_gpu_complete(void *display,int status);
++// Set by a display driver that can show the next offered frame from the GPU's own image (NGP_DIRECT).
++volatile uint32_t native_gop_direct;
+ // Provided by a board whose display driver scans a frame other than the firmware console's (zeta: both panels spanned into one
+ // wide frame): adjusts the console's geometry to the scanout the driver really shows. Absent, the console is the scanout.
+ void native_gop_presenter_video(PE_Video *video) __attribute__((weak_import));
+@@ -196,7 +198,7 @@
+     }
+     swap.map=map;
+     out->sequence=sequence;out->address=map->getVirtualAddress();out->bytes=map->getLength();out->stride=stride;
+-    out->width=width;out->height=height;out->format=NGP_BGRX8888;out->reserved=identity;
++    out->width=width;out->height=height;out->format=NGP_BGRX8888|(native_gop_direct?NGP_DIRECT:0);out->reserved=identity;
+     IOLockUnlock(gate);memory->release();OSSafeReleaseNULL(retired);return kIOReturnSuccess;
+ }
+ IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
+--- a/NativeGOPWire.h
++++ b/NativeGOPWire.h
+@@ -12,6 +12,9 @@
+ enum { NGP_METHOD_MODE=0,NGP_METHOD_PRESENT=1,NGP_METHOD_WAIT_SWAP=2,NGP_METHOD_COMPLETE_SWAP=3,NGP_MEMORY_SCANOUT_RW=1 };
+ struct NGPWait {uint64_t timeout_ms;};
+ struct NGPSwap {uint64_t sequence,address,bytes,stride;uint32_t width,height,format,reserved;};
+-struct NGPComplete {uint64_t sequence;uint32_t status,reserved;};
++// NGP_DIRECT in an offered frame's format: the display can read the frame's own GPU image. A client that knows it waits for the image's GPU
++// work and names it in `picture` (vkGetMemoryFdKHR of memory made for export) instead of copying; 0: it was copied.
++enum { NGP_DIRECT=0x100 };
++struct NGPComplete {uint64_t sequence;uint32_t status,picture;};
+ static_assert(sizeof(NGPWait)==8 && sizeof(NGPSwap)==48 && sizeof(NGPComplete)==16,"GOP hand-off ABI");
+ static_assert(sizeof(NGPMode)==40 && sizeof(NGPPresent)==32 && sizeof(NGPTransfer)==16,"GOP transfer ABI");

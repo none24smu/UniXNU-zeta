@@ -1,0 +1,49 @@
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -38,6 +38,9 @@
+ extern "C" volatile uint32_t native_adreno_io_coherent;
+ /* Per kernel method: [method][0] calls, [1] calls that returned non-zero, [2] last status, [3] total time (us, 32-bit). Method numbers are the ABI's (1..16). */
+ extern "C" {extern uint64_t (*native_adreno_vm_now_us)(void);volatile uint32_t native_adreno_method_stats[20][4];volatile uint32_t native_adreno_map_fail[7][2];}
++/* Board hook: a call that was answered with an error a client does not simply repeat (busy and "not finished yet" are neither), the client's
++ * live objects and the pages it asked for, if it asked for any. The driver turns most of these into a lost device. */
++extern "C" {void (*native_adreno_refused)(uint32_t method,uint32_t status,uint64_t objects,uint64_t bytes)=nullptr;}
+ static void noteImport(IOReturn status,uint32_t stage,uint64_t bytes,uint64_t address)
+ {
+     if(!status)return;
+@@ -422,13 +425,16 @@
+ {
+     struct Tally {
+         uint32_t method;uint64_t began;IOReturn *result;const NativeAdrenoRingClock *clock;
+-        Tally(uint32_t m,IOReturn *r,const NativeAdrenoRingClock *c):method(m),began(c && c->now_us?c->now_us(c->cookie):0),result(r),clock(c) {}
++        const NativeAdrenoUserClient *client;uint64_t bytes=0;
++        Tally(const NativeAdrenoUserClient *u,uint32_t m,IOReturn *r,const NativeAdrenoRingClock *c):method(m),began(c && c->now_us?c->now_us(c->cookie):0),result(r),clock(c),client(u) {}
+         ~Tally() {
+             if(method>=20)return;
+             const uint64_t now=clock && clock->now_us?clock->now_us(clock->cookie):0;
+             native_adreno_method_stats[method][0]=native_adreno_method_stats[method][0]+1;
+             if(*result)native_adreno_method_stats[method][1]=native_adreno_method_stats[method][1]+1;
+-            native_adreno_method_stats[method][2]=(uint32_t)*result;
++            if(*result && (!native_adreno_method_stats[method][1] || *result!=kIOReturnTimeout))native_adreno_method_stats[method][2]=(uint32_t)*result;
++            if(native_adreno_refused && *result && *result!=kIOReturnBusy && *result!=kIOReturnTimeout && *result!=kIOReturnUnsupported)
++                native_adreno_refused(method,(uint32_t)*result,client->liveObjects(),bytes);
+             native_adreno_method_stats[method][3]=native_adreno_method_stats[method][3]+(uint32_t)(now-began);
+         }
+     };
+@@ -437,7 +443,7 @@
+     vm_clock=clock;
+     native_adreno_vm_now_us=[]()->uint64_t{return vm_clock && vm_clock->now_us?vm_clock->now_us(vm_clock->cookie):0;};
+     IOReturn tally_result=kIOReturnSuccess;
+-    Tally tally(method,&tally_result,clock);
++    Tally tally(this,method,&tally_result,clock);
+     const size_t expected_in=inputSize(method),expected_out=outputSize(method);
+     if(expected_in==SIZE_MAX || expected_out==SIZE_MAX)return kIOReturnUnsupported;
+     if(input_size!=expected_in || output_size!=expected_out)return kIOReturnBadArgument;
+@@ -453,7 +459,7 @@
+     case NativeAdrenoMethodBoAlloc: {
+         NativeAdrenoAbiBoAlloc request{};
+         memcpy(&request,input,sizeof(request));
+-        NativeAdrenoAbiBoAllocReply reply{};
++        NativeAdrenoAbiBoAllocReply reply{};tally.bytes=request.bytes;
+         status=allocBo(&request,&reply);
+         if(!status)memcpy(output,&reply,sizeof(reply));
+         break;

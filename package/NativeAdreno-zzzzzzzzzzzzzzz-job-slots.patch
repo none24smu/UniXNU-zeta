@@ -1,0 +1,88 @@
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -23,7 +23,7 @@
+ /* Kernel-side execbuf: turns validated indirect buffers into one ring
+  * submission and owns a device reference per distinct buffer until the
+  * timestamp fence is actually observed. This is not a userspace ABI and not a
+- * scheduler: at most eight jobs are outstanding, callers serialize every
++ * scheduler: at most 24 jobs are outstanding, callers serialize every
+  * method, and the ring/VM must already be attached to the same live context.
+  * Buffers may be sub-ranges of a live VM mapping but never a different IOVA,
+  * unmapped handle, table pool or a range that includes unreadable bytes.
+@@ -36,7 +36,7 @@
+         uint64_t handles[16]{};
+         uint32_t queue=0;
+         bool active=false;
+-    } jobs_[8];
++    } jobs_[24];
+     NativeAdrenoVm *vm_=nullptr;
+     NativeAdrenoRing *ring_=nullptr;
+     NativeAdrenoSubmitStats stats_{};
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -1,12 +1,13 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoSubmit.h"
+ #include "AdrenoPM4.h"
++#include "NativeAdrenoABI.h"
+ #include <IOKit/IOLib.h>
+ 
+ /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
+  * and IB_SIZE in dwords (bits 0..19), exactly as the pinned adreno_pm4.xml
+  * domain states and Linux msm_gem_submit.c converts the userspace byte size. */
+-enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,SubmitMaxJobs=8,
++enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,SubmitMaxJobs=24,SubmitClientJobs=8,
+     SubmitMaxBuffers=16,SubmitMaxIbBytes=0xfffffu*4u,
+     SubmitAuditBytes=256u*1024u};   /* IB bytes the write-combine audit compares per submission */
+ extern "C" {volatile uint32_t native_adreno_coherence[8];}
+@@ -31,7 +32,7 @@
+ /* Marks for XNU's event recorder (kdebug), nothing while it is off: a job handed to the GPU, and what the GPU's clock said of it. */
+ extern "C" void kernel_debug(uint32_t debugid,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t);
+ enum:uint32_t {kTraceJobSubmitted=0xa0010004,kTraceJobRan=0xa0010008};
+-extern "C" {volatile uint64_t native_adreno_profile[11];volatile uint32_t native_adreno_jobs[16][8];}
++extern "C" {volatile uint64_t native_adreno_profile[11];volatile uint32_t native_adreno_jobs[32][8];}
+ static void spent(unsigned at,uint64_t since) {native_adreno_profile[at]=native_adreno_profile[at]+(mach_absolute_time()-since);}
+ IOReturn NativeAdrenoSubmit::poison()
+ {
+@@ -65,7 +66,7 @@
+     const uint64_t began=mach_absolute_time();
+     if(vm_->acquireImported())return poison();
+     spent(6,began);native_adreno_profile[5]=native_adreno_profile[5]+1;
+-    volatile uint32_t *record=native_adreno_jobs[job.fence&15];
++    volatile uint32_t *record=native_adreno_jobs[job.fence&31];
+     uint64_t handed=0,start=0,end=0;
+     if(record[0]==job.fence) {
+         record[5]=(uint32_t)((mach_absolute_time()-began)*10/192);
+@@ -132,6 +133,12 @@
+     if(swept)return swept;
+     Job *job=free();
+     if(!job)return kIOReturnBusy;
++    /* iOS's render server gives nine jobs a frame and has two frames on the way: with eight slots for every client its ninth job waited
++     * until the GPU had finished the first, so no frame was ever recorded while the one before it was drawn. A client may hold more
++     * than eight only while eight stay free for the others. */
++    size_t taken=0,own=0;
++    for(const auto &other:jobs_)if(other.active) {++taken;own+=other.queue/NativeAdrenoAbiMaxQueues==queue/NativeAdrenoAbiMaxQueues;}
++    if(own>=SubmitClientJobs && SubmitMaxJobs-taken<=SubmitClientJobs)return kIOReturnBusy;
+     for(size_t i=0;i<handle_count;++i) {
+         IOReturn status=vm_->holdJob(handles[i]);
+         if(status) {
+@@ -236,7 +243,7 @@
+     ++stats_.submissions;
+     spent(4,called);native_adreno_profile[0]=native_adreno_profile[0]+1;
+     {
+-        volatile uint32_t *record=native_adreno_jobs[value&15];
++        volatile uint32_t *record=native_adreno_jobs[value&31];
+         record[0]=value;record[1]=(uint32_t)buffers[0].bytes;record[2]=(uint32_t)((mach_absolute_time()-called)*10/192);
+         record[3]=record[4]=record[5]=0;record[6]=queue;record[7]=(uint32_t)count;
+     }
+--- a/NativeAdrenoUserClient.h
++++ b/NativeAdrenoUserClient.h
+@@ -13,7 +13,7 @@
+  * pointer values. A mapping is retirable only through freeBo, which unmaps
+  * first and then releases the backing object; both steps must succeed.
+  * Up to NativeAdrenoClientMaxObjects live objects and the execbuf's own eight-job limit apply. */
+-enum : unsigned {NativeAdrenoClientHandleBits=12};
++enum : unsigned {NativeAdrenoClientHandleBits=13};
+ enum : size_t {NativeAdrenoClientMaxObjects=size_t(1)<<NativeAdrenoClientHandleBits,NativeAdrenoClientContiguousFirstBytes=65536};
+ class NativeAdrenoUserClient final {
+     struct Queue {uint32_t id=0;bool active=false;};

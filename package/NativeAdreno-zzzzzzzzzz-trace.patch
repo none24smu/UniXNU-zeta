@@ -1,0 +1,28 @@
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -28,6 +28,9 @@
+ /* Called with each accepted submission before the CP gets it (GpuWatch.inc: `gpu capture`). */
+ extern "C" {void (*native_adreno_submit_hook)(NativeAdrenoVm *,uint32_t fence,const NativeAdrenoSubmitBuffer *,size_t)=nullptr;}
+ extern "C" uint64_t mach_absolute_time(void);
++/* Marks for XNU's event recorder (kdebug), nothing while it is off: a job handed to the GPU, and what the GPU's clock said of it. */
++extern "C" void kernel_debug(uint32_t debugid,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t);
++enum:uint32_t {kTraceJobSubmitted=0xa0010004,kTraceJobRan=0xa0010008};
+ extern "C" {volatile uint64_t native_adreno_profile[11];volatile uint32_t native_adreno_jobs[16][8];}
+ static void spent(unsigned at,uint64_t since) {native_adreno_profile[at]=native_adreno_profile[at]+(mach_absolute_time()-since);}
+ IOReturn NativeAdrenoSubmit::poison()
+@@ -70,6 +73,7 @@
+             native_adreno_profile[7]=native_adreno_profile[7]+1;native_adreno_profile[8]=native_adreno_profile[8]+(end-start);
+             if(end-start>native_adreno_profile[9])native_adreno_profile[9]=end-start;
+             if(start>handed)native_adreno_profile[10]=native_adreno_profile[10]+(start-handed);
++            kernel_debug(kTraceJobRan,job.fence,start,end,job.queue,0);
+             record[3]=start>handed?(uint32_t)((start-handed)*10/192):0;record[4]=(uint32_t)((end-start)*10/192);
+         }
+     }
+@@ -236,6 +240,7 @@
+         record[0]=value;record[1]=(uint32_t)buffers[0].bytes;record[2]=(uint32_t)((mach_absolute_time()-called)*10/192);
+         record[3]=record[4]=record[5]=0;record[6]=queue;record[7]=(uint32_t)count;
+     }
++    kernel_debug(kTraceJobSubmitted,value,count,queue,0,0);
+     if(outstanding()>stats_.peak_jobs)stats_.peak_jobs=outstanding();
+     *fence=value;
+     return kIOReturnSuccess;

@@ -23,6 +23,7 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t pa,size_t bytes,NativeAdreno
 {const NativeAdrenoPhysicalSpan s={0,pa,bytes};return NativeAdrenoMaintainPhysicalSpans(&s,1,0,bytes,op);}
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t,bool){return 0;}
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *,size_t,uint32_t *reset){*reset=0;return 0;}
+extern "C" {uint64_t gPhysBase=0x100000000,gPhysSize=0x160000000;uintptr_t ml_io_map_wcomb(uintptr_t,uintptr_t){return 0;}}
 static void clear(){maintained.clear();operations.clear();begin_count=end_count=0;fail_page=SIZE_MAX;}
 int main(){
     NativeAdrenoMemory memory;

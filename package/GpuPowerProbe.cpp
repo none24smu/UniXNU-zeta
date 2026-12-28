@@ -42,6 +42,7 @@
 #include "NativeAdrenoGmuContext.h"
 #include "ZetaGmu.h"
 #include "ZetaA660HwInit.h"
+#include "ArmSmmu4K.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoRing.h"
 #include "AdrenoPM4.h"
@@ -50,6 +51,8 @@
 #include <IOKit/IOUserClient.h>
 #include <string.h>
 
+#include "ZetaScm.h"
+extern "C" bool zeta_llcc_start(void);                 // ZetaLlcc.c
 extern "C" {
 struct gpb_result native_gpu_power_result;
 struct NativeAdrenoGmuContextReport native_gpu_gmu_context;
@@ -72,7 +75,7 @@ extern "C" const char *native_adreno_client_line(const char **) __attribute__((w
 // One row per process name that opened the plugin type (NativeAdrenoPublish.cpp, same layout): opens granted, refused (open cap or no free
 // slot) with the last refusal, closes, the slot held now (0xff none) and the peak window use.
 struct ZetaClientRecord {char name[20]; uint32_t opens, refused, closes, slot, peak_mib, last_refusal;};
-extern "C" ZetaClientRecord native_adreno_client_log[8] __attribute__((weak));
+extern "C" ZetaClientRecord native_adreno_client_log[48] __attribute__((weak));
 // The scanout hand-off the publish unit tunnels (methods 0x7000-0x7003, memory type 'SC') is UniXNU NativeMobileDisplay's
 // NativeGOPPresenter, built beside NativeLegacyDisplay (scripts/build-native-legacy-display.py, sheng-fb-gpu=1).
 // sheng's BootLog.c keeps the render server's exported pipeline caches in its UFS log area; zeta has no export area, so every
@@ -156,6 +159,8 @@ void gmuMemoryCheck(unsigned bits) {
 }
 void gmuContext(const gpb_result &r) {
     const bool ready = r.smmu == GPB_DONE && !r.io_error && gpb_gdsc_on(r.cx_gdscr) && !r.smr_valid;
+    // Before the first table of either context is built: buffers of the GPU's own memory lie in blocks of 16 pages and more (adoptGpuMemory).
+    ArmSmmu4KContiguousRuns = 1;
     if (!ready || !NativeAdrenoGmuContextBringup) {
         IOLog("zeta-gpu: gmu context %s\n", !NativeAdrenoGmuContextBringup ? "not linked" : "skipped, prerequisites");
         return;
@@ -389,7 +394,9 @@ int ringBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
 int ringPublish(void *, const volatile uint32_t *, size_t) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
 int ringAcquire(void *, volatile uint32_t *, size_t) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
 uint64_t ringNow(void *) {uint64_t us = 0; coldNow(nullptr, &us); return us;}
-int ringIdle(void *) {IODelay(20); return 0;}
+// Until the GPU's next interrupt, at most 100 us (GpuWatch.inc); spinning only where a thread cannot sleep.
+bool irqIdle();
+int ringIdle(void *) {if (!irqIdle()) IODelay(20); return 0;}
 void gpuCtxProgress(uint32_t step) {
     IOLog("zeta-gpu: gpu context step %u\n", step);
     native_gpu_power_stage = 0x90 + step;
@@ -403,8 +410,8 @@ void cpState(const char *what) {
           gpuRd(ZETA_RBBM_SECVID_TRUST_CNTL));
 }
 // a6xx_start for adreno_gpu_core_a660v2: veto_fal10, highest_bank_bit 16, prim_fifo_threshold 0x00300000, hang_detect_cycles
-// 0xcfffff, disable_tseskip, the stock DT's qcom,min-access-length 32 and qcom,ubwc-mode 4 (UBWC 4.0). Preemption and LLCC
-// slices are not set up (no context switch record; the GPU LLCC slices stay at their reset state).
+// 0xcfffff, disable_tseskip, the stock DT's qcom,min-access-length 32 and qcom,ubwc-mode 4 (UBWC 4.0). Preemption is not set up
+// (no context switch record).
 void a660Start() {
     static const uint32_t addressModes[] = {ZETA_CP_ADDR_MODE_CNTL, ZETA_VSC_ADDR_MODE_CNTL, ZETA_GRAS_ADDR_MODE_CNTL,
         ZETA_RB_ADDR_MODE_CNTL, ZETA_PC_ADDR_MODE_CNTL, ZETA_HLSQ_ADDR_MODE_CNTL, ZETA_VFD_ADDR_MODE_CNTL, ZETA_VPC_ADDR_MODE_CNTL,
@@ -444,6 +451,13 @@ void a660Start() {
     // a6xx_protect_init.
     gpuWr(ZETA_CP_PROTECT_CNTL, (1u << 0) | (1u << 1) | (1u << 3));
     for (const auto &r : ZetaA660Protect) gpuWr(r[0], r[1]);
+    // a6xx_llc_configure_gpu_scid: the GPU's accesses go to its own slice of the system cache, UCHE's (GBIF_SCACHE_CNTL0) with partial lines.
+    if (zeta_llcc_start()) {
+        constexpr uint32_t kGbifScacheCntl0 = 0x3c01, kGbifScacheCntl1 = 0x3c02, kSlice = 12;
+        gpuRmw(kGbifScacheCntl1, (1u << 25) - 1, kSlice | kSlice << 5 | kSlice << 10 | kSlice << 15 | kSlice << 20);
+        gpuRmw(kGbifScacheCntl0, 0x1fu << 10 | 1u << 8, kSlice << 10 | 1u << 8);
+        IOLog("zeta-gpu: system cache %08x %08x\n", gpuRd(kGbifScacheCntl0), gpuRd(kGbifScacheCntl1));
+    }
     gpuWr(ZETA_CP_CHICKEN_DBG, 0x1);
     gpuWr(ZETA_RBBM_GBIF_CLIENT_QOS_CNTL, 0x0);
     gpuWr(ZETA_UCHE_CMDQ_CONFIG, 0x66906);
@@ -491,21 +505,10 @@ size_t a660PwrupList(volatile uint32_t *out, size_t bytes) {
 struct ScmRes {int64_t a0; uint64_t a1; uint32_t ms, resumes;};
 // QCOM_SCM_INTERRUPTED (1) resumes with x0 = 1 and the returned x6; QCOM_SCM_V2_EBUSY (-12) retries after 30 ms, at most 20 times.
 ScmRes scmCall(uint64_t fn, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2) {
-    uint64_t first = fn, a6 = 0;
     const uint64_t start = ringNow(nullptr);
-    auto done = [&](int64_t a0, uint64_t a1, unsigned resumes) {
-        return ScmRes{a0, a1, static_cast<uint32_t>((ringNow(nullptr) - start) / 1000), resumes};
-    };
-    for (unsigned resume = 0, busy = 0; resume < 10000;) {
-        register uint64_t x0 asm("x0") = first, x1 asm("x1") = arginfo, x2 asm("x2") = p0, x3 asm("x3") = p1;
-        register uint64_t x4 asm("x4") = p2, x5 asm("x5") = 0, x6 asm("x6") = a6, x7 asm("x7") = 0;
-        asm volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
-                     :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-        if (x0 == 1) {first = 1; a6 = x6; ++resume; continue;}
-        if (static_cast<int64_t>(x0) == -12 && busy++ < 20) {first = fn; a6 = 0; IOSleep(30); continue;}
-        return done(static_cast<int64_t>(x0), x1, resume);
-    }
-    return done(-1000, 0, 10000);
+    uint64_t answer = 0;
+    const int64_t result = zeta_scm_call(fn, arginfo, p0, p1, p2, &answer);
+    return ScmRes{result, answer, static_cast<uint32_t>((ringNow(nullptr) - start) / 1000), 0};
 }
 // ARM_SMCCC_CALL_VAL(STD, SMC_64, OWNER_SIP, QCOM_SCM_SVC_PIL << 8 | cmd).
 constexpr uint64_t kScmPil(uint32_t cmd) {return 0x42000000u | (0x02u << 8) | cmd;}
@@ -617,7 +620,75 @@ bool zapAndSecure() {
     zapState(z[4] ? "secure-mode timeout" : "done");
     return !z[4];
 }
+// a6xx_send_cp_init: CP_ME_INIT (0x48), 11 payload dwords, CP_INIT_MASK 0x16f
+bool cpInitWords(uint32_t init[12]) {
+    for (unsigned i = 0; i < 12; ++i) init[i] = 0;
+    if (AdrenoPM4Type7(0x48, 11, &init[0]) != AdrenoPM4Success) return false;
+    const uint64_t listIova = gGpuBuffers[3].iova;
+    init[1] = 0x16f;                 // MAX_CONTEXT, ERROR_DETECTION, HEADER_DUMP, DEFAULT_RESET_STATE, UCODE_WORKAROUND,
+                                     // OPERATION_MODE, REGISTER_INIT_LIST_WITH_SPINLOCK
+    init[2] = 0x00000003;            // hardware contexts
+    init[3] = 0x20000000;            // error detection
+    init[4] = 0; init[5] = 0;        // header dump address, enable and size
+    init[6] = 0;                     // no ucode workarounds
+    init[7] = 0x00000002;            // operation mode
+    init[8] = static_cast<uint32_t>(listIova); init[9] = static_cast<uint32_t>(listIova >> 32); init[10] = 0;
+    return true;
+}
+// ACTLR of the GPU's and the GMU's context banks: how far the SMMU fetches translations ahead. lahaina-gpu.dtsi gives every stream of
+// this SMMU 0x32B (qcom,actlr), and the context is flushed after the change (arm-smmu-qcom.c qsmmuv500_init_cb).
+constexpr uint32_t kStockActlr = 0x32b;
+void smmuActlr(uint32_t value) {
+    volatile uint32_t *smmu = reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress());
+    const uint32_t id1 = native_gpu_gmu_context.id1;
+    const size_t page = (id1 >> 31) ? 0x10000 : 0x1000, banks = page << (((id1 >> 28) & 7) + 1);
+    const unsigned both[] = {0, kGmuBank};
+    for (unsigned bank : both) {
+        volatile uint32_t *cb = smmu + (banks + bank * page) / 4;
+        const uint32_t before = cb[1];
+        cb[1] = value;
+        __asm__ volatile("dsb sy" ::: "memory");
+        cb[0x618 / 4] = 0;    // TLBIALL, TLBSYNC, TLBSTATUS
+        cb[0x7f0 / 4] = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+        unsigned n = 0;
+        while ((cb[0x7f4 / 4] & 1) && ++n < 1000) IODelay(10);
+        IOLog("zeta-gpu: smmu bank %u actlr %08x -> %08x, flushed after %u\n", bank, before, cb[1], n);
+    }
+}
+#include "GpuCounters.h"
+size_t counterWords(uint32_t *out) {   // CP_WAIT_FOR_IDLE, then one register write each (a6xx_counter_inline_enable)
+    size_t at = 0;
+    if (AdrenoPM4Type7(0x26, 0, &out[at++]) != AdrenoPM4Success) return 0;
+    for (const auto &c : kCounterSelects) {
+        if (AdrenoPM4Type4(c.reg, 1, &out[at++]) != AdrenoPM4Success) return 0;
+        out[at++] = c.event;
+    }
+    return at;
+}
+constexpr size_t kCounterWords = 1 + 2 * sizeof kCounterSelects / sizeof *kCounterSelects;
 void publishGpu();
+// The GPU's own memory: the phone has 6 GiB of DRAM from 0x100000000, the kernel owns the first 5.5 GiB of it (build.py, --owned-memory-size)
+// and nothing used the rest. Buffers from here are one piece each; from the VM they come in 16 KiB pieces, about 50000 of them for a home
+// screen, and each new mapping moved that list. The last 128 MiB stay unused: UEFI's own data, 100 MiB at the end, was there.
+constexpr uint64_t kDramEnd = 0x280000000, kFirmwareTail = 128ull << 20;
+extern "C" uint64_t gPhysBase, gPhysSize;
+void adoptGpuMemory() {
+    const uint64_t from = (gPhysBase + gPhysSize + 0x1fffff) & ~0x1fffffull, to = kDramEnd - kFirmwareTail;
+    if (from < 0x100000000 || from >= to || to - from > (1ull << 30)) {
+        IOLog("zeta-gpu: no memory of its own, kernel memory ends at %#llx\n", static_cast<unsigned long long>(gPhysBase + gPhysSize));
+        return;
+    }
+    const IOReturn status = NativeAdrenoMemory::adoptPool(from, static_cast<size_t>(to - from));
+    IOLog("zeta-gpu: %llu MiB of its own memory at %#llx status %#x\n", static_cast<unsigned long long>((to - from) >> 20),
+          static_cast<unsigned long long>(from), static_cast<unsigned>(status));
+    // The pictures the display reads by itself lie below 4 GiB: "Kernel gap1" of the UEFI's memory map, where a stock kernel would be, after
+    // the 2 MiB of ramoops. Nothing in the stock device tree reserves any of it and XNU's memory begins at 0x100000000.
+    constexpr uint64_t kPictures = 0xa9200000, kPicturesEnd = 0xb0000000;
+    const IOReturn pictures = NativeAdrenoMemory::adoptPictures(kPictures, static_cast<size_t>(kPicturesEnd - kPictures));
+    IOLog("zeta-gpu: %llu MiB for the screen's pictures at %#llx status %#x\n", static_cast<unsigned long long>((kPicturesEnd - kPictures) >> 20),
+          static_cast<unsigned long long>(kPictures), static_cast<unsigned>(pictures));
+}
 void gpuStart() {
     uint32_t *c = native_gpu_cp;
     if (!NativeAdrenoGpuContextBringup || !NativeAdrenoGpuContextBuffers || !gSmmuMap) {IOLog("zeta-gpu: gpu start not linked\n"); return;}
@@ -628,6 +699,7 @@ void gpuStart() {
     }
     if (!gSqeFirmware) {IOLog("zeta-gpu: gpu start skipped, no /chosen zeta-gpu-sqe in the ADT\n"); return;}
     // 1. The GPU's context bank and buffers.
+    adoptGpuMemory();
     NativeAdrenoGmuContextReport &q = native_gpu_context;
     const IOReturn ctx = NativeAdrenoGpuContextBringup(reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
         kSmmuWindow, 0, 2, NATIVE_ADRENO_ROUTE(0, 4), NATIVE_ADRENO_STREAM(0, 0x400), NATIVE_ADRENO_ROUTE(1, 5),
@@ -636,6 +708,7 @@ void gpuStart() {
           "ttbr0 %016llx\n", q.step, static_cast<unsigned>(ctx), q.program_status, q.route_status, q.program_phase,
           q.program_enabled, q.route_phase, q.routes_verified, q.spans, static_cast<unsigned long long>(q.ttbr0));
     if (ctx) return;
+    smmuActlr(kStockActlr);
     c[0] = 1;
     if (NativeAdrenoGpuContextBuffers(gGpuBuffers)) {IOLog("zeta-gpu: gpu buffers refused\n"); return;}
     for (unsigned i = 0; i < 5; ++i) {
@@ -685,17 +758,8 @@ void gpuStart() {
     gpuWr(ZETA_CP_SQE_CNTL, 1);
     // 5. a6xx_send_cp_init: CP_ME_INIT (0x48), 11 payload dwords, CP_INIT_MASK 0x16f.
     c[0] = 5;
-    uint32_t init[12] = {};
-    if (AdrenoPM4Type7(0x48, 11, &init[0]) != AdrenoPM4Success) {cpState("pm4"); return;}
-    const uint64_t listIova = gGpuBuffers[3].iova;
-    init[1] = 0x16f;                 // MAX_CONTEXT, ERROR_DETECTION, HEADER_DUMP, DEFAULT_RESET_STATE, UCODE_WORKAROUND,
-                                     // OPERATION_MODE, REGISTER_INIT_LIST_WITH_SPINLOCK
-    init[2] = 0x00000003;            // hardware contexts
-    init[3] = 0x20000000;            // error detection
-    init[4] = 0; init[5] = 0;        // header dump address, enable and size
-    init[6] = 0;                     // no ucode workarounds
-    init[7] = 0x00000002;            // operation mode
-    init[8] = static_cast<uint32_t>(listIova); init[9] = static_cast<uint32_t>(listIova >> 32); init[10] = 0;
+    uint32_t init[12];
+    if (!cpInitWords(init)) {cpState("pm4"); return;}
     uint32_t fence = 0;
     c[2] = static_cast<uint32_t>(gRing.submit(init, 12, &fence));
     if (c[2]) {cpState("init refused"); return;}
@@ -729,6 +793,12 @@ void gpuStart() {
     native_gpu_power_stage = c[0] == 10 ? 0x9a : 0x9f;
     unsigned publish = 1;
     PE_parse_boot_argn("zeta-gpu-publish", &publish, sizeof publish);
+    if (c[0] == 10) {
+        static uint32_t select[kCounterWords];
+        const size_t n = counterWords(select);
+        const int sent = n ? static_cast<int>(gRing.submit(select, n, &fence)) : -1, done = sent ? -1 : static_cast<int>(gRing.wait(fence, &clock, 200000, &c[4]));
+        IOLog("zeta-gpu: counters %u words sent %d done %d\n", unsigned(n), sent, done);
+    }
     if (c[0] == 10 && publish) publishGpu();
 }
 
@@ -736,7 +806,7 @@ void gpuStart() {
 // and the ring, the accelerator service is published, and one kernel-side connection runs the user-client path a Metal process
 // takes: device info, two BOs mapped at client addresses, a CPU view of each through clientMemoryForType, three CP_MEM_WRITEs
 // in a framed submission (drm/msm a6xx_submit framing, NativeAdreno-a6xx-fence.patch), the fence wait and clientClose. The
-// coherence proof is not run: user BOs keep per-submission cache maintenance.
+// GPU's interrupt and the proof that it sees the CPU's caches come first (GpuWatch.inc).
 NativeAdrenoSubmit gSubmit;
 NativeAdrenoTimer gTimer;
 // Constant facts for the Vulkan driver: chip id 0x06060001 (A660, lahaina-v2-gpu.dtsi), gmem 1.5 MiB (adreno_gpu_core_a660v2),
@@ -878,21 +948,27 @@ void metalText() {
     if (line && line[0] && strncmp(line, client, 63)) {strlcpy(client, line, sizeof client); IOLog("zeta-metal: client %s %s\n", name, client);}
 }
 
+// How far into its own window a client's mappings reached.
+unsigned windowPeak(const ZetaClientRecord &row) {
+    const uint32_t start = row.slot < NativeAdrenoGpuClientCount ? uint32_t(NativeAdrenoGpuClientWindow(row.slot).start >> 20) : 0;
+    return row.peak_mib > start ? row.peak_mib - start : 0;
+}
 // Each opener row of the plugin's connections when it changes: which process holds a slot, and which was refused (the open cap: a process
 // other than the render server gets eight per boot; or every slot taken), so a respawned client's "no-device" names its cause.
 void openers() {
     const ZetaClientRecord *log = native_adreno_client_log;
     if (!log) return;
-    static ZetaClientRecord seen[8];
-    for (unsigned i = 0; i < 8; ++i) {
+    static ZetaClientRecord seen[48];
+    for (unsigned i = 0; i < 48; ++i) {
         const ZetaClientRecord row = log[i];
         if (!row.name[0] || !memcmp(&row, &seen[i], sizeof row)) continue;
         seen[i] = row;
         IOLog("zeta-gpu: opener %.20s opens %u refused %u (last %08x) closes %u slot %u peak %u MiB\n", row.name, row.opens, row.refused,
-              row.last_refusal, row.closes, row.slot, row.peak_mib);
+              row.last_refusal, row.closes, row.slot, windowPeak(row));
     }
 }
 
+void gpuWatch(NativeAdrenoVm *, unsigned, uint32_t, uint32_t, uint32_t);
 void beatThread(void *, wait_result_t) {
     if (!gSmmuMap) return;
     volatile uint32_t *smmu = reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress());
@@ -940,6 +1016,7 @@ void beatThread(void *, wait_result_t) {
             IOLog("zeta-beat: %llu ms gx %08x cx %08x clients %u/%u rbbm %08x int %08x rb %x/%x hwfault %08x cp-int %08x\n", now / 1000000,
                   r[10], r[11], r[12], r[13], g[0], g[1], g[2], g[3], g[4], g[5]);
         }
+        gpuWatch(NativeAdrenoGpuContextVm(), n, g[5], g[2], g[3]);
         if (n % 4 == 0) metalText();
         if (n % 4 == 0) openers();
         memcpy(last, r, sizeof r);
@@ -991,6 +1068,8 @@ void hypervisorWatchdog() {
     if (kernel_thread_start(vwdtPetThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 
+#include "GpuWatch.inc"
+
 void publishGpu() {
     hypervisorWatchdog();
     if (!native_adreno_publish || !native_adreno_published_service || !native_adreno_publish_stats) {
@@ -1000,6 +1079,10 @@ void publishGpu() {
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
     if (!vm) {IOLog("zeta-gpu: publish: no GPU VM\n"); return;}
     const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    irqStart();
+    native_adreno_dram_read32 = dramRead32;
+    native_adreno_cached_read32 = cachedRead32;
+    coherenceProof(vm);
     const IOReturn attached = gSubmit.attach(vm, &gRing);
     const IOReturn timer = gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
     const IOReturn published = attached ? attached :
@@ -1032,6 +1115,7 @@ void publishGpu() {
           "closed %u gfsr %08x\n", static_cast<unsigned>(attached), static_cast<unsigned>(timer), static_cast<unsigned>(published), ok, n,
           static_cast<unsigned>(err), errAt, v1, v2, memStatus, opened, closed, f[0]);
     native_gpu_power_stage = v1 == 4 && v2 == 4 ? 0xa4 : 0xaf;
+    paceStart();
     unsigned beat = 1;
     PE_parse_boot_argn("zeta-gpu-beat", &beat, sizeof beat);
     thread_t thread = nullptr;

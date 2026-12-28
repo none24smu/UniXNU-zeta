@@ -1,0 +1,35 @@
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -398,16 +398,21 @@
+     }
+     return kIOReturnBadArgument;
+ }
++extern "C" volatile uint32_t zeta_combined_lost;   /* XNU, osfmk/arm/pmap/pmap.c */
+ IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const
+ {
+     if(!reset)return kIOReturnBadArgument;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
++    /* Read before the walk: a page lost during it makes the next submission walk again. The walk took 0.25 ms of every one. */
++    const uint32_t lost=__atomic_load_n(&zeta_combined_lost,__ATOMIC_SEQ_CST);
++    if(combined_walked_ && combined_lost_==lost)return kIOReturnSuccess;
+     for(size_t i=0;i<used_slots_;++i) {
+         const Mapping &m=mappings_[i];
+         if(!m.memory)continue;
+         const IOReturn status=m.memory->reassertWriteCombined(reset);
+         if(status)return status;
+     }
++    combined_lost_=lost;combined_walked_=true;
+     return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoVm::auditRange(uint64_t iova,size_t bytes,uint32_t *lines,uint32_t *dirty,uint32_t *stale) const
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -119,6 +119,8 @@
+     /* Before a submission while write-combined BOs are trusted: every page of every mapped write-combined BO that XNU set back to the
+      * default attribute is write-combined again (and its lines written back); *reset counts the pages. */
+     IOReturn reassertWriteCombined(uint32_t *reset) const;
++    mutable uint32_t combined_lost_=0;   /* the kernel's count of pages that stopped being write-combined, at the last walk */
++    mutable bool combined_walked_=false;
+     IOReturn auditRange(uint64_t iova,size_t bytes,uint32_t *lines,uint32_t *dirty,uint32_t *stale) const;
+     /* Read-only description of a live mapping; never pins or extends it. */
+     IOReturn describe(uint64_t handle,uint64_t *iova,size_t *bytes,unsigned *permissions) const;

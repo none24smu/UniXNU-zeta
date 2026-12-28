@@ -1,0 +1,235 @@
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -761,3 +761,9 @@
+     if(name)*name=native_adreno_client_name;
+     return native_adreno_client_text;
+ }
++/* The GPU's reset (GpuRecover.inc) keeps every submission and every map out for its time. */
++extern "C" void native_adreno_publish_lock(bool take)
++{
++    if(!g.lock)return;
++    if(take)IOLockLock(g.lock);else IOLockUnlock(g.lock);
++}
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -194,17 +194,81 @@
+     ring_bytes_=ring_bytes;ring_iova_=ring_iova;
+     fence_=static_cast<volatile uint32_t *>(fence);fence_bytes_=fence_bytes;fence_iova_=fence_iova;
+     for(size_t i=0;i<fence_bytes_/4;++i)fence_[i]=0;
+-    const uint32_t control=(uint32_t)(ilog2(ring_bytes/8)&0x3f)|(ilog2(RingBlockBytes/8)<<8);
++    const IOReturn programmed=programRing();
++    if(programmed)return programmed;
++    uint32_t rptr=0;IOReturn status=readRptr(&rptr);
++    if(status)return status;
++    next_=rptr;seqno_=0;completed_=0;submissions_=0;
++    for(Place &p:places_)p=Place{};
++    attached_=true;return kIOReturnSuccess;
++}
++IOReturn NativeAdrenoRing::programRing()
++{
++    const uint32_t control=(uint32_t)(ilog2(ring_bytes_/8)&0x3f)|(ilog2(RingBlockBytes/8)<<8);
+     const uint32_t base_lo=(uint32_t)ring_iova_,base_hi=(uint32_t)(ring_iova_>>32);
+     const uint32_t rptr_lo=(uint32_t)fence_iova_,rptr_hi=(uint32_t)(fence_iova_>>32);
+     const uint32_t writes[]={RingBase,base_lo,RingBase+1,base_hi,RingControl,control,
+         RingRptrAddress,rptr_lo,RingRptrAddress+1,rptr_hi,RingWptr,0,RingScratch,0};
+     for(size_t i=0;i<sizeof(writes)/sizeof(writes[0]);i+=2)
+         if(io_.write32(io_.cookie,writes[i],writes[i+1]))return poison();
+-    uint32_t rptr=0;IOReturn status=readRptr(&rptr);
+-    if(status)return status;
+-    next_=rptr;seqno_=0;completed_=0;submissions_=0;
+-    attached_=true;return kIOReturnSuccess;
++    return kIOReturnSuccess;
++}
++IOReturn NativeAdrenoRing::restartBegin(uint32_t *copy,size_t copy_words)
++{
++    if(!attached_ || poisoned_)return kIOReturnNotReady;
++    if(!copy || copy_words!=ring_bytes_/4)return kIOReturnBadArgument;
++    if(cache_.acquire(cache_.cookie,fence_,fence_bytes_))return poison();
++    if(fence_[1]>seqno_)return poison();
++    if(!restarting_)for(size_t i=0;i<copy_words;++i)copy[i]=ring_[i];   /* a second try after a failed one keeps the first copy */
++    fence_[0]=0;
++    restarting_=true;next_=0;rptr_shadow_=0;
++    return programRing();
++}
++IOReturn NativeAdrenoRing::restartWords(const uint32_t *words,size_t word_count)
++{
++    const uint32_t size_words=(uint32_t)(ring_bytes_/4);
++    if(!restarting_ || poisoned_)return kIOReturnNotReady;
++    if(!words || !word_count || word_count>size_words/2 || next_+word_count>=size_words)return kIOReturnBadArgument;
++    for(size_t i=0;i<word_count;++i)ring_[next_+i]=words[i];
++    if(cache_.publish(cache_.cookie,ring_,ring_bytes_) || io_.barrier(io_.cookie))return poison();
++    next_+=(uint32_t)word_count;
++    return io_.write32(io_.cookie,RingWptr,next_)?poison():kIOReturnSuccess;
++}
++bool NativeAdrenoRing::restartDrained()
++{
++    uint32_t rptr=0;
++    return restarting_ && !readRptr(&rptr) && rptr==next_;
++}
++IOReturn NativeAdrenoRing::restartFinish(const uint32_t *copy,uint32_t *stopped,uint32_t *again)
++{
++    if(!copy || !stopped || !again)return kIOReturnBadArgument;
++    *stopped=0;*again=0;
++    if(!restarting_ || poisoned_)return kIOReturnNotReady;
++    if(cache_.acquire(cache_.cookie,fence_,fence_bytes_))return poison();
++    const uint32_t mask=(uint32_t)(ring_bytes_/4)-1,done=fence_[1];
++    if(done>seqno_)return poison();
++    /* What was pending fitted the ring beside the 8 words submitWords() keeps free; the start-up packets need room too. */
++    uint32_t at=next_,room=mask-7-next_;
++    for(uint32_t fence=done+1;fence<=seqno_;++fence) {
++        Place &p=places_[fence&63];
++        const bool run=fence!=done+1 && p.fence==fence && p.words<=room;
++        const uint32_t begin=at;
++        if(run) {
++            for(uint32_t i=0;i<p.words;++i)ring_[(at+i)&mask]=copy[(p.begin+i)&mask];
++            at=(at+p.words)&mask;room-=p.words;++*again;
++        } else {
++            if(room<RingFenceWords)return poison();
++            const IOReturn status=emitFence(at,fence,&at);
++            if(status)return status;
++            room-=RingFenceWords;
++            if(!*stopped)*stopped=fence;
++        }
++        p=Place{fence,begin,(at-begin)&mask};
++    }
++    if(cache_.publish(cache_.cookie,ring_,ring_bytes_) || io_.barrier(io_.cookie))return poison();
++    if(at!=next_ && io_.write32(io_.cookie,RingWptr,at))return poison();
++    next_=at;restarting_=false;
++    return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoRing::detach()
+ {
+@@ -226,7 +290,7 @@
+ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,bool framed)
+ {
+     if(!fence)return kIOReturnBadArgument;*fence=0;
+-    if(!attached_ || poisoned_)return kIOReturnNotReady;
++    if(!attached_ || poisoned_ || restarting_)return kIOReturnNotReady;
+     if(!words || !word_count || word_count>SIZE_MAX/sizeof(uint32_t))return kIOReturnBadArgument;
+     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
+     const bool reset=framed && reset_pending_ && !a6xx_;
+@@ -278,7 +342,8 @@
+         doorbell_[(seqno_+1)&31]=(uint64_t)high<<32|low;
+     }
+     if(io_.write32(io_.cookie,RingWptr,end))return poison();
+-    next_=end;*fence=++seqno_;++submissions_;
++    const uint32_t begin=next_;
++    next_=end;*fence=++seqno_;++submissions_;places_[seqno_&63]=Place{seqno_,begin,(end-begin)&mask};
+     if(reset)reset_pending_=false;
+     return kIOReturnSuccess;
+ }
+--- a/NativeAdrenoRing.h
++++ b/NativeAdrenoRing.h
+@@ -52,7 +52,9 @@
+     uint32_t next_=0,rptr_shadow_=0,seqno_=0,completed_=0,submissions_=0;
+     uint64_t doorbell_[32]={};   /* the always-on counter when each of the last submissions was handed to the CP */
+     bool stamped() const {return a6xx_ && fence_bytes_>=StampOffset+32*16;}
+-    bool attached_=false,poisoned_=false,reset_pending_=false,a6xx_=false;
++    struct Place {uint32_t fence,begin,words;} places_[64]={};   /* where each of the last submissions is in the ring, by its fence */
++    bool attached_=false,poisoned_=false,reset_pending_=false,a6xx_=false,restarting_=false;
++    IOReturn programRing();
+     IOReturn poison();
+     IOReturn readRptr(uint32_t *);
+     IOReturn emitPrologue(uint32_t at,bool reset,uint32_t *end);
+@@ -89,6 +91,14 @@
+      * frames user buffers as drm/msm a6xx_submit() does: CCU depth and color invalidates before them, that same fence after,
+      * no thread control or context entry (one page table, no BV thread). */
+     void useA6xxFence() {if(!attached_)a6xx_=true;}
++    /* After a GPU reset, with the caller alone on the ring. restartBegin() keeps a copy of the ring (copy_words = its size in words)
++     * and programs the CP's ring registers for an empty one; the caller unhalts the SQE and sends CP_ME_INIT and the like with
++     * restartWords() until restartDrained(). restartFinish() then queues what the CP had not finished: the submission it stopped in is
++     * only signalled, the ones behind it run again, in their order and with their fences (as msm_gpu's recover_worker() does). */
++    IOReturn restartBegin(uint32_t *copy,size_t copy_words);
++    IOReturn restartWords(const uint32_t *words,size_t word_count);
++    bool restartDrained();
++    IOReturn restartFinish(const uint32_t *copy,uint32_t *stopped,uint32_t *again);
+     /* Polls the CP-written timestamp after invalidating the fence page. Never
+      * writes registers and never advances the ring. Timeout is not poison. */
+     NativeAdrenoRingFence wait(uint32_t fence,const NativeAdrenoRingClock *,
+--- /dev/null
++++ b/tests/test_restart.cpp
+@@ -0,0 +1,84 @@
++// The ring across GPU resets: a small CP runs the packets, stops for good at some jobs, and is reset.
++#include "../NativeAdrenoRing.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <vector>
++#define CHECK(x) do{if(!(x)){fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#x);exit(1);}}while(0)
++static constexpr uint32_t Words=2048,RingIova=0x100000,FenceIova=0x200000;
++static uint32_t ring[Words],fencePage[1024],regs[0x10000];
++static uint32_t rptr,wptr,initWords;
++static bool stuck;
++static std::vector<uint32_t> ran;
++static uint64_t us;
++static void run()     // the CP: from the read to the write pointer
++{
++    while(!stuck && rptr!=wptr) {
++        const uint32_t h=ring[rptr];uint32_t count;
++        auto arg=[&](uint32_t i){return ring[(rptr+1+i)%Words];};
++        if((h>>28)==4)count=h&0x7f;
++        else {
++            CHECK((h>>28)==7);count=h&0x3fff;const uint32_t op=(h>>16)&0x7f;
++            if(op==0x10) {if(arg(0)&0x80000000u) {stuck=true;return;} ran.push_back(arg(0));}
++            else if(op==0x48)++initWords;
++            else if(op==0x46 && count>=4 && arg(1)>=FenceIova && arg(1)<FenceIova+4096) {   // cache flush with a timestamp
++                const uint32_t at=(arg(1)-FenceIova)/4;
++                if(at==1)CHECK(arg(3)>fencePage[1]);
++                fencePage[at]=arg(3);
++            }
++        }
++        rptr=(rptr+1+count)%Words;
++    }
++}
++static int write32(void *,uint32_t reg,uint32_t value) {CHECK(reg<0x10000);regs[reg]=value;if(reg==0x807){wptr=value;CHECK(value<Words);}return 0;}
++static int read32(void *,uint32_t reg,uint32_t *value) {*value=reg==0x806?rptr:regs[reg];return 0;}
++static int barrier(void *) {return 0;}
++static int publish(void *,const volatile uint32_t *,size_t) {return 0;}
++static int acquire(void *,volatile uint32_t *,size_t) {return 0;}
++static uint64_t now(void *) {return us+=100;}
++int main()
++{
++    const NativeAdrenoRingIo io{nullptr,write32,read32,barrier};const NativeAdrenoRingCache cache{nullptr,publish,acquire};
++    const NativeAdrenoRingClock clock{nullptr,now,nullptr};
++    NativeAdrenoRing r;r.useA6xxFence();
++    CHECK(!r.attach(&io,&cache,ring,sizeof ring,RingIova,fencePage,sizeof fencePage,FenceIova));
++    static uint32_t copy[Words];uint32_t stopped=0,again=0,fence=0,seen=0;
++    CHECK(r.restartWords(copy,4)==kIOReturnNotReady && r.restartFinish(copy,&stopped,&again)==kIOReturnNotReady);
++    CHECK(r.restartBegin(copy,Words-1)==kIOReturnBadArgument);
++    std::vector<uint32_t> want;uint32_t job=0,resets=0,againAll=0,tries=0,jobs=0;srand(7);
++    for(unsigned step=0;step<200000;++step) {
++        uint32_t words[600];const uint32_t n=2+rand()%(rand()%8?40:500);
++        const bool bad=rand()%50==0;
++        for(uint32_t i=0;i<n;++i)words[i]=0xdead0000u|i;
++        uint32_t parity=0x9669;const uint32_t payload=n-1;    // TYPE7 NOP with odd parity bits, as AdrenoPM4Type7 makes them
++        auto odd=[&](uint32_t v){v^=v>>16;v^=v>>8;v^=v>>4;return (parity>>(v&15))&1u;};
++        words[0]=7u<<28|payload|odd(payload)<<15|0x10u<<16|odd(0x10)<<23;
++        ++job;words[1]=bad?0x80000000u|job:job;
++        const IOReturn status=r.submitFramed(words,n,&fence);
++        CHECK(status==kIOReturnSuccess || status==kIOReturnNoResources);
++        if(!status) {++jobs;if(!bad)want.push_back(job);}
++        if(rand()%3==0 || status)run();
++        if(stuck && (rand()%6==0 || status)) {
++            // the reset; now and then the first try fails after its start-up packets
++            const uint32_t doneBefore=fencePage[1],last=r.lastSubmitted();
++            for(unsigned attempt=rand()%4==0?2:1;attempt;--attempt) {
++                ++tries;stuck=false;rptr=wptr=0;
++                CHECK(!r.restartBegin(copy,Words));
++                CHECK(r.submitFramed(words,n,&fence)==kIOReturnNotReady);
++                uint32_t init[12]={0x70c8000b|1u<<23};init[0]=7u<<28|11|odd(11)<<15|0x48u<<16|odd(0x48)<<23;
++                CHECK(!r.restartWords(init,12));CHECK(!r.restartDrained());run();CHECK(r.restartDrained());
++            }
++            CHECK(!r.restartFinish(copy,&stopped,&again));
++            CHECK(stopped==doneBefore+1 && again==last-doneBefore-1 && r.lastSubmitted()==last);
++            ++resets;againAll+=again;
++            if(rand()%2)run();
++        }
++    }
++    while(true) {run();if(!stuck)break;stuck=false;rptr=wptr=0;CHECK(!r.restartBegin(copy,Words));CHECK(!r.restartFinish(copy,&stopped,&again));++resets;}
++    CHECK(r.wait(r.lastSubmitted(),&clock,1000,&seen)==NativeAdrenoRingFenceComplete && seen==r.lastSubmitted() && !r.poisoned());
++    CHECK(ran==want);     // each good job once, in its order, and nothing of the bad ones
++    // a reset of an idle ring drops nothing
++    rptr=wptr=0;CHECK(!r.restartBegin(copy,Words) && !r.restartFinish(copy,&stopped,&again) && !stopped && !again);
++    printf("PASS ring restart: %u jobs, %u resets (%u tries), %u jobs run again\n",jobs,resets,tries,againAll);
++    return 0;
++}

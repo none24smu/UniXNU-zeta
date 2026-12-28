@@ -1,0 +1,155 @@
+Turnip: copy buffers as rectangles of whole rows, and equally spaced row regions as one, where it copied one row at a time.
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 1d33085..d705e78 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -3725,7 +3725,31 @@ copy_buffer(struct tu_cmd_buffer *cmd,
+    while (blocks) {
+       uint32_t src_x = (src_va & 63) / block_size;
+       uint32_t dst_x = (dst_va & 63) / block_size;
++
++      /* The 2D engine takes about two clocks for a pixel of a blit one row
++       * high. From two whole rows on, copy a rectangle of 4 KiB rows. Its rows
++       * start on a cache line of the destination, so that no two of them
++       * write the same line.
++       */
++      const uint32_t row = 4096;
++      if (!dst_x && blocks * block_size >= 2 * row) {
++         uint32_t height = MIN2(blocks * block_size / row, 0x4000);
++         ops->src_buffer(cmd, cs, format, src_va & ~63, row, src_x + row / block_size,
++                         height, format);
++         ops->dst_buffer(     cs, format, dst_va, row, format);
++         ops->coords(cmd, cs, (VkOffset2D) {0}, (VkOffset2D) {src_x},
++                     (VkExtent2D) {row / block_size, height});
++         ops->run(cmd, cs);
++
++         src_va += (uint64_t) row * height;
++         dst_va += (uint64_t) row * height;
++         blocks -= (uint64_t) row / block_size * height;
++         continue;
++      }
++
+       uint32_t width = MIN2(MIN2(blocks, 0x4000 - src_x), 0x4000 - dst_x);
++      if (dst_x && blocks * block_size >= 3 * row)
++         width = 64 / block_size - dst_x;
+ 
+       ops->src_buffer(cmd, cs, format, src_va & ~63, 0, src_x + width, 1, format);
+       ops->dst_buffer(     cs, format, dst_va & ~63, 0, format);
+@@ -3740,6 +3764,35 @@ copy_buffer(struct tu_cmd_buffer *cmd,
+    ops->teardown(cmd, cs);
+ }
+ 
++/* How many of the regions, from the first, are the rows of one rectangle that a
++ * single 2D blit can copy: of one size, and a constant whole number of cache
++ * lines apart on both sides.
++ */
++static uint32_t
++copy_buffer_rows(const VkBufferCopy2 *regions, uint32_t count, uint64_t src_va,
++                 uint64_t dst_va, uint32_t block_size)
++{
++   if (count < 2 || regions[1].srcOffset <= regions[0].srcOffset ||
++       regions[1].dstOffset <= regions[0].dstOffset)
++      return 1;
++
++   const uint64_t size = regions[0].size;
++   const uint64_t src_pitch = regions[1].srcOffset - regions[0].srcOffset;
++   const uint64_t dst_pitch = regions[1].dstOffset - regions[0].dstOffset;
++   if ((src_pitch | dst_pitch) & 63 || src_pitch > 0x40000 || dst_pitch > 0x40000 ||
++       ((src_va & 63) + size) / block_size > 0x4000 ||
++       ((dst_va & 63) + size) / block_size > 0x4000 ||
++       (dst_va & 63) + size > dst_pitch)
++      return 1;
++
++   uint32_t rows = 1;
++   while (rows < MIN2(count, 0x4000) && regions[rows].size == size &&
++          regions[rows].srcOffset == regions[0].srcOffset + rows * src_pitch &&
++          regions[rows].dstOffset == regions[0].dstOffset + rows * dst_pitch)
++      rows++;
++   return rows;
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+@@ -3775,6 +3828,36 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+    uint32_t total_size = 0;
+    for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
+       const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[i];
++
++      const uint64_t src_va = vk_buffer_address(&src_buffer->vk, region->srcOffset);
++      const uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, region->dstOffset);
++      const uint32_t rows = copy_buffer_rows(region, pCopyBufferInfo->regionCount - i,
++                                             src_va, dst_va, block_size);
++      if (rows > 1) {
++         const struct blit_ops *ops = &r2d_ops<CHIP>;
++         struct tu_cs *cs = &cmd->cs;
++         const enum pipe_format format = block_size == 16 ? PIPE_FORMAT_R32G32B32A32_UINT :
++                                         block_size == 4 ? PIPE_FORMAT_R32_UINT : PIPE_FORMAT_R8_UNORM;
++         const uint32_t src_x = (src_va & 63) / block_size, dst_x = (dst_va & 63) / block_size;
++         const uint32_t width = region->size / block_size;
++         const uint32_t dst_pitch = region[1].dstOffset - region->dstOffset;
++
++         handle_buffer_unaligned_store<CHIP>(cmd, dst_va, (uint64_t) dst_pitch * (rows - 1) + region->size,
++                                             &unaligned_store);
++         ops->setup(cmd, cs, format, format, VK_IMAGE_ASPECT_COLOR_BIT, 0, false, false,
++                    VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
++         ops->src_buffer(cmd, cs, format, src_va & ~63, region[1].srcOffset - region->srcOffset,
++                         src_x + width, rows, format);
++         ops->dst_buffer(cs, format, dst_va & ~63, dst_pitch, format);
++         ops->coords(cmd, cs, (VkOffset2D) {dst_x}, (VkOffset2D) {src_x}, (VkExtent2D) {width, rows});
++         ops->run(cmd, cs);
++         ops->teardown(cmd, cs);
++
++         total_size += region->size * rows;
++         i += rows - 1;
++         continue;
++      }
++
+       total_size += region->size;
+       copy_buffer<CHIP>(cmd,
+                         vk_buffer_address(&dst_buffer->vk, region->dstOffset),
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index a8ccd76..329f45e 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -63,6 +63,7 @@ struct tu_bo {
+     * CPU mapping (IOConnectMapMemory64 memory type). */
+    uint64_t darwin_handle;
+    uint32_t darwin_token;
++   bool darwin_coherent;
+ #endif
+ 
+    bool implicit_sync : 1;
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index b03c6ee..88daf1d 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -362,7 +362,9 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   NativeAdrenoAbiBoAlloc alloc = {.bytes = size, .align_log2 = 12, .contiguous = 0};
++   /* Memory the CPU reads is cached and coherent where the board proved it; the rest is write-combined once it is mapped. */
++   const bool coherent = dev->physical_device->has_cached_coherent_memory && (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++   NativeAdrenoAbiBoAlloc alloc = {.bytes = size, .align_log2 = 12, .contiguous = coherent ? 2u : 0u};
+    NativeAdrenoAbiBoAllocReply reply = {};
+    kern_return_t kr = dw_call(NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
+    if (kr != KERN_SUCCESS) {
+@@ -400,6 +402,7 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+       .unique_id = reply.handle,
+    };
+    bo->darwin_handle = reply.handle;
++   bo->darwin_coherent = coherent;
+ 
+    tu_dump_bo_init(dev, bo);
+    TU_RMV(bo_allocate, dev, bo);
+@@ -490,7 +493,7 @@ darwin_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+    /* IOUserClient::mapClientMemory64 takes the cache mode from THESE flags, not from the descriptor the driver returns, so a plain
+     * kIOMapAnywhere would give a cached mapping of memory the GPU reads non-cacheable. Write combine is Normal non-cacheable: the
+     * GPU sees CPU writes after a barrier, and memcpy/unaligned stores stay legal (device-memory mappings fault on those). */
+-   uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) | kIOMapWriteCombineCache;
++   uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) | (bo->darwin_coherent ? kIOMapCopybackCache : kIOMapWriteCombineCache);
+    kr = IOConnectMapMemory64(dw.conn, reply.token, mach_task_self(), &address, &length, options);
+    if (kr != KERN_SUCCESS || !address || length < bo->size) {
+       NativeAdrenoAbiBoCpuUnmap undo = {.handle = bo->darwin_handle, .token = reply.token};

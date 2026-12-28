@@ -1,0 +1,322 @@
+--- a/NativeAdrenoGpuContext.cpp
++++ b/NativeAdrenoGpuContext.cpp
+@@ -71,9 +71,10 @@
+     if(!status) {
+         step(VmAttach);
+         NativeAdrenoVmRegion lower={&tables_,smmu_.arenaHandle(),smmu_.stateHandle()};
+-        /* 65536 spans: 256 MiB of BOs even when every page is its own span. The Metal runtime pools its memory in 64 MiB blocks,
+-         * which XNU rarely finds physically contiguous; one scattered block is 16384 spans (int-070 ran out at 16384). */
+-        status=vm_.attach(io,smmu_.configHandle(),smmu_.streamsHandle(),&lower,nullptr,131072,262144);
++        /* Every program's memory together, in pieces that are physically whole: some minutes after a start XNU has only single 16 KiB
++         * pages left to give, 65536 of them a GiB. 131072 ran out when the wallpapers were drawn anew, and the render server was
++         * refused a picture's surface. 6 GiB: all the memory there is. */
++        status=vm_.attach(io,smmu_.configHandle(),smmu_.streamsHandle(),&lower,nullptr,393216,262144);
+     }
+     if(!status) {
+         step(Map);
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -767,6 +767,20 @@
+     if(!g.lock)return;
+     if(take)IOLockLock(g.lock);else IOLockUnlock(g.lock);
+ }
++/* `gpu memory`: the pieces mapped and their limit, and what NativeAdrenoVm::refused() says: count, why, bytes, pieces, pieces and objects then. */
++extern "C" bool native_adreno_mapping_limits(uint64_t out[8])
++{
++    if(!g.lock)return false;
++    IOLockLock(g.lock);
++    const bool found=g.vm;
++    if(found) {
++        const auto &r=g.vm->refused();
++        const uint64_t all[8]={g.vm->spanCount(),g.vm->spanCapacity(),r.count,r.why,r.bytes,r.spans,r.mapped,r.objects};
++        for(unsigned i=0;i<8;++i)out[i]=all[i];
++    }
++    IOLockUnlock(g.lock);
++    return found;
++}
+ /* `gpu memory` (package/GpuWatch.inc): the mapping in slot, under the lock every connection's calls take. */
+ extern "C" bool native_adreno_mapping(size_t slot,uint64_t *iova,uint64_t *bytes)
+ {
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -1,6 +1,5 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoVm.h"
+-#include "NativeAdrenoVmAlias.h"
+ extern "C" volatile uint32_t native_adreno_trace_stage;
+ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_adreno_cached_read32)(uint64_t,uint32_t *);
+     int (*native_adreno_line_audit)(uint64_t,size_t,uint32_t *,uint32_t *);}
+@@ -90,7 +89,7 @@
+     size_t capacity,unsigned budget)
+ {
+     if(attached_ || ranges_ || poisoned_)return kIOReturnBusy;
+-    if(!io || !context || !streams || (!lower && !upper) || !capacity || capacity>262144 ||
++    if(!io || !context || !streams || (!lower && !upper) || !capacity || capacity>NativeAdrenoVmMaxSpans ||
+         !budget || budget>1048576 || (lower && !validBinding(*lower,0)) || (upper && !validBinding(*upper,1)))
+         return kIOReturnBadArgument;
+     ranges_=IONewData(ArmSmmu4KRange,capacity);if(!ranges_)return kIOReturnNoMemory;
+@@ -105,7 +104,7 @@
+             regions_[0]={};regions_[1]={};return kIOReturnBadArgument;
+         }
+     }
+-    used_slots_=0;free_slot_=0;memset(class_ranges_,0,sizeof class_ranges_);
++    used_slots_=0;free_slot_=0;
+     /* ranges_ is kept sorted and disjoint here and preflight compares every new memory with it, so the kit need not. */
+     for(auto &r:regions_)if(r.arena)r.arena->ranges_checked=1;
+     attached_=true;
+@@ -117,6 +116,7 @@
+     if(poisoned_ || objects_ || spanCount())return kIOReturnBusy;
+     if(!attached_)return kIOReturnNotReady;
+     IODeleteData(ranges_,ArmSmmu4KRange,capacity_);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);
++    pages_.clear();
+     attached_=false;regions_[0]={};regions_[1]={};context_=nullptr;streams_=nullptr;capacity_=0;
+     return kIOReturnSuccess;
+ }
+@@ -163,42 +163,55 @@
+         offset+=span.bytes;
+     }
+     if(offset!=memory->bytes())return kIOReturnBadArgument;
+-    /* Only another cache/shareability/privilege class can conflict. Reuse the
+-     * arena's caller-owned temporary alias scratch before the table transaction
+-     * uses it. Index the smaller side and query the other in O(log n); neither
+-     * the resource spans nor the actual page tables are modified here. */
+-    const unsigned mine=aliasClass(permissions,writeback,shareability);
+-    const size_t other=spanCount()-class_ranges_[mine];
+-    if(!other)return kIOReturnSuccess;
+-    const bool indexNew=memory->spanCount()<=other;
+-    const size_t smaller=indexNew?memory->spanCount():other;
+-    uint32_t *order=a->alias_scratch;
+-    if(order && smaller<=a->alias_scratch_entries) {
+-        if(indexNew) {
+-            for(size_t i=0;i<smaller;++i)order[i]=(uint32_t)i;
+-            NativeAdrenoPhysicalIndex index(memory->spans(),order,smaller);
+-            for(size_t i=0;i<spanCount();++i) {
+-                const auto &r=ranges_[i];
+-                if(aliasClass(r.permissions,r.writeback,r.shareability)!=mine && index.overlaps(r.physical,r.bytes))return kIOReturnBadArgument;
+-            }
+-        } else {
+-            size_t n=0;
+-            for(size_t i=0;i<spanCount();++i)
+-                if(aliasClass(ranges_[i].permissions,ranges_[i].writeback,ranges_[i].shareability)!=mine)order[n++]=(uint32_t)i;
+-            NativeAdrenoPhysicalIndex index(ranges_,order,n);
+-            for(size_t j=0;j<memory->spanCount();++j)
+-                if(index.overlaps(memory->spans()[j].physical,memory->spans()[j].bytes))return kIOReturnBadArgument;
+-        }
+-        return kIOReturnSuccess;
++    /* Only another cache/shareability/privilege class can conflict: what the memory's own pages are mapped as says it (PageUse), whatever
++     * the number of other mappings. Looking the new spans up among everyone's took 0.8 ms of the 1 ms of a map, 22 ms at worst. */
++    return pages_.conflicts(memory->spans(),memory->spanCount(),aliasClass(permissions,writeback,shareability))?kIOReturnBadArgument:kIOReturnSuccess;
++}
++/* The entry of a 4 KiB page of physical memory: null where nothing of its GiB was ever mapped. */
++uint16_t *NativeAdrenoVm::PageUse::entry(uint64_t physical) const
++{
++    const uint64_t chunk=physical>>30;
++    return chunk<Chunks && chunks[chunk]?chunks[chunk]+((physical>>12)&(ChunkEntries-1)):nullptr;
++}
++bool NativeAdrenoVm::PageUse::conflicts(const NativeAdrenoPhysicalSpan *spans,size_t count,unsigned mine) const
++{
++    for(size_t i=0;i<count;++i)for(uint64_t at=0;at<spans[i].bytes;at+=4096) {
++        const uint16_t *use=entry(spans[i].physical+at);
++        if(use && *use && ((unsigned)*use>>CountBits)!=mine)return true;
+     }
+-    /* Small/unconfigured callers retain the conservative allocation-free path. */
+-    for(size_t i=0;i<spanCount();++i) {
+-        const ArmSmmu4KRange &r=ranges_[i];
+-        if(aliasClass(r.permissions,r.writeback,r.shareability)==mine)continue;
+-        for(size_t j=0;j<memory->spanCount();++j)
+-            if(overlap(memory->spans()[j].physical,memory->spans()[j].bytes,r.physical,r.bytes))return kIOReturnBadArgument;
++    return false;
++}
++/* One mapping more of every page of the spans, or nothing at all: a page mapped as another class, one mapped too often already (one
++ * import can name the same page many times) and memory for a table all refuse, and what was counted until then is taken back. */
++bool NativeAdrenoVm::PageUse::add(const NativeAdrenoPhysicalSpan *spans,size_t count,unsigned mine)
++{
++    for(size_t i=0;i<count;++i)for(uint64_t at=0;at<spans[i].bytes;at+=4096) {
++        const uint64_t chunk=(spans[i].physical+at)>>30;
++        if(chunk<Chunks && !chunks[chunk]) {
++            chunks[chunk]=IONewData(uint16_t,ChunkEntries);
++            if(chunks[chunk])memset(chunks[chunk],0,ChunkEntries*sizeof(uint16_t));
++        }
++        uint16_t *use=entry(spans[i].physical+at);
++        if(!use || (*use && ((unsigned)*use>>CountBits)!=mine) || (*use&CountMask)==CountMask) {
++            for(uint64_t back=0;back<at;back+=4096)drop(spans[i].physical+back);
++            remove(spans,i);return false;
++        }
++        *use=(uint16_t)(mine<<CountBits|((*use&CountMask)+1u));
+     }
+-    return kIOReturnSuccess;
++    return true;
++}
++void NativeAdrenoVm::PageUse::drop(uint64_t physical)
++{
++    uint16_t *use=entry(physical);
++    if(use && *use && !(--*use&CountMask))*use=0;
++}
++void NativeAdrenoVm::PageUse::remove(const NativeAdrenoPhysicalSpan *spans,size_t count)
++{
++    for(size_t i=0;i<count;++i)for(uint64_t at=0;at<spans[i].bytes;at+=4096)drop(spans[i].physical+at);
++}
++void NativeAdrenoVm::PageUse::clear()
++{
++    for(auto &chunk:chunks)if(chunk) {IODeleteData(chunk,uint16_t,ChunkEntries);chunk=nullptr;}
+ }
+ NativeAdrenoVm::Mapping *NativeAdrenoVm::find(uint64_t handle)
+ {
+@@ -224,7 +237,6 @@
+ void NativeAdrenoVm::insert(size_t n,unsigned upper)
+ {
+     const size_t count=spanCount(),at=firstEndingAfter(ranges_[count].iova,upper);
+-    class_ranges_[aliasClass(ranges_[count].permissions,ranges_[count].writeback,ranges_[count].shareability)]+=n;
+     ArmSmmu4KRange few[32];
+     if(n<=sizeof few/sizeof *few && at<count) {
+         memcpy(few,ranges_+count,n*sizeof *few);
+@@ -236,7 +248,6 @@
+ void NativeAdrenoVm::erase(size_t at,size_t n,unsigned upper)
+ {
+     const size_t count=spanCount();
+-    class_ranges_[aliasClass(ranges_[at].permissions,ranges_[at].writeback,ranges_[at].shareability)]-=n;
+     memmove(ranges_+at,ranges_+at+n,(count-at-n)*sizeof(*ranges_));
+     if(upper)upper_count_-=n;else lower_count_-=n;
+ }
+@@ -246,12 +257,15 @@
+     if(!handle)return kIOReturnBadArgument;*handle=0;result_={};
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     PhaseClock clock;
+-    IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability);if(checked)return checked;
++    IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability);
++    if(checked) {refused_={refused_.count+1,uint32_t(checked),memory?memory->bytes():0,memory?memory->spanCount():0,spanCount(),objects_};return checked;}
+     if(next_handle_>=UINT64_MAX>>NativeAdrenoVmSlotBits)return kIOReturnNoResources;
+     clock.lap(0,5); /* Previously omitted preflight; map slot 5 was unused. */
+     ArmSmmu4KStatus status=observeCheap();if(status)return fail(status);
+     clock.lap(0,1);
+-    checked=memory->holdForDevice();if(checked)return checked;
++    const unsigned mine=aliasClass(permissions,writeback,shareability);
++    if(!pages_.add(memory->spans(),memory->spanCount(),mine))return kIOReturnNoResources;
++    checked=memory->holdForDevice();if(checked) {pages_.remove(memory->spans(),memory->spanCount());return checked;}
+     Mapping *record=take();
+     if(!record) {memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
+     *record={memory,0,iova,memory->spanCount(),0,permissions,writeback,shareability,0};++objects_;
+@@ -275,6 +289,8 @@
+         /* No leaf table left for a block of the range: nothing was changed, so the memory is simply not mapped. */
+         if(memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
+         *record={};record->next_free=free_slot_;free_slot_=(uint32_t)(record-mappings_)+1;--objects_;
++        pages_.remove(memory->spans(),memory->spanCount());
++        refused_={refused_.count+1,UINT32_MAX,memory->bytes(),memory->spanCount(),spanCount(),objects_};
+         return kIOReturnNoResources;
+     }
+     if(status)return fail(status);
+@@ -319,7 +335,7 @@
+     native_adreno_trace_stage=13;
+     if(status)return fail(status);
+     clock.lap(1,3);
+-    erase(at,spans,upper);record->mapped_spans=0;result_.completed_spans=spans;
++    erase(at,spans,upper);pages_.remove(record->memory->spans(),spans);record->mapped_spans=0;result_.completed_spans=spans;
+     native_adreno_trace_stage=14;
+     clock.lap(1,4);
+     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -29,7 +29,7 @@
+ /* One VM is shared by every published client (NativeAdrenoGpuClientCount) and
+  * the kernel's own mappings; the bound is for all of them together. A handle
+  * names its record: the slot in the low bits, a serial number above them. */
+-enum : size_t {NativeAdrenoVmMaxObjects=16384};
++enum : size_t {NativeAdrenoVmMaxObjects=16384,NativeAdrenoVmMaxSpans=524288};   /* 8 GiB of memory in single 16 KiB pages */
+ enum : unsigned {NativeAdrenoVmSlotBits=14};
+ static_assert(NativeAdrenoVmMaxObjects==size_t(1)<<NativeAdrenoVmSlotBits);
+ /* Board hook for sampleWord(): reads one aligned word of physical memory through a fresh uncached mapping; 0 on success. */
+@@ -60,7 +60,18 @@
+     uint64_t next_handle_=1;
+     size_t used_slots_=0;                 /* records ever used: every live one is below */
+     uint32_t free_slot_=0;                /* the free records below used_slots_: slot + 1 of the first */
+-    size_t class_ranges_[16]{};           /* mapped ranges per cache/shareability/privilege class */
++    /* What each 4 KiB page of physical memory is mapped as: its cache/shareability/privilege class and how often, tables of a GiB each
++     * made when first needed. A page has one class at a time. */
++    struct PageUse {
++        enum : unsigned {Chunks=1024,ChunkEntries=1u<<18,CountBits=12,CountMask=(1u<<CountBits)-1};
++        uint16_t *chunks[Chunks]{};
++        uint16_t *entry(uint64_t physical) const;
++        bool conflicts(const NativeAdrenoPhysicalSpan *,size_t count,unsigned mine) const;
++        bool add(const NativeAdrenoPhysicalSpan *,size_t count,unsigned mine);
++        void remove(const NativeAdrenoPhysicalSpan *,size_t count);
++        void drop(uint64_t physical);
++        void clear();
++    } pages_;
+     bool attached_=false,poisoned_=false,distrust_write_combined_=false;
+     NativeAdrenoVmResult result_{};
+     ArmSmmu4KLiveRegion region(unsigned) const;
+@@ -119,6 +130,11 @@
+     /* Before a submission while write-combined BOs are trusted: every page of every mapped write-combined BO that XNU set back to the
+      * default attribute is write-combined again (and its lines written back); *reset counts the pages. */
+     IOReturn reassertWriteCombined(uint32_t *reset) const;
++    /* The mappings that were refused: how many, and of the last why (the table tree full: UINT32_MAX), its bytes and pieces, and the
++     * pieces and objects mapped then. */
++    struct Refused {uint64_t count;uint32_t why;uint64_t bytes,spans,mapped,objects;};
++    const Refused &refused() const {return refused_;}
++    size_t spanCapacity() const {return capacity_;}
+     /* The live mapping in slot, for a list of what the GPU's memory is used for; false past the last slot, *bytes 0 for an empty one. */
+     bool mapped(size_t slot,uint64_t *iova,uint64_t *bytes) const {
+         if(slot>=used_slots_)return false;
+@@ -126,6 +142,7 @@
+     }
+     mutable uint32_t combined_lost_=0;   /* the kernel's count of pages that stopped being write-combined, at the last walk */
+     mutable bool combined_walked_=false;
++    Refused refused_{};
+     IOReturn auditRange(uint64_t iova,size_t bytes,uint32_t *lines,uint32_t *dirty,uint32_t *stale) const;
+     /* Read-only description of a live mapping; never pins or extends it. */
+     IOReturn describe(uint64_t handle,uint64_t *iova,size_t *bytes,unsigned *permissions) const;
+--- a/tests/test_vm.cpp
++++ b/tests/test_vm.cpp
+@@ -219,6 +219,40 @@
+         CHECK(!s.vm.detach()&&!s.tables.retireAfterQuiescence()&&!s.tables.release());
+         CHECK(fixture.live.empty()&&fixture.metadata.empty());
+     }
++    /* A page's class lasts as long as any mapping of it, in whatever order they go, and is free again after the last one. */
++    {
++        Fixture s;CHECK(exposed(s)==kIOReturnSuccess);
++        NativeAdrenoMemory one,two,other;
++        CHECK(!one.allocate(8192,40,false,8192));
++        fixture.next_physical=one.spans()[0].physical+4096;CHECK(!two.allocate(4096,40,false,4096));
++        fixture.next_physical=one.spans()[0].physical+4096;CHECK(!other.allocate(4096,40,false,4096));
++        uint64_t a=0,b=0,c=0;
++        CHECK(!s.vm.map(&one,0,0x800000,3,0,2,&a)&&!s.vm.map(&two,0,0x804000,3,0,2,&b));
++        CHECK(s.vm.map(&other,0,0x806000,3,1,3,&c)==kIOReturnBadArgument&&s.vm.refused().count==1);
++        CHECK(!s.vm.unmap(a)&&s.vm.map(&other,0,0x806000,3,1,3,&c)==kIOReturnBadArgument&&!other.deviceReferences());
++        CHECK(!s.vm.unmap(b)&&!s.vm.map(&other,0,0x806000,3,1,3,&c));
++        CHECK(s.vm.map(&two,0,0x804000,3,0,2,&b)==kIOReturnBadArgument&&!s.vm.unmap(c));
++        CHECK(!s.vm.map(&two,0,0x804000,3,0,2,&b)&&!s.vm.unmap(b));
++        CHECK(!one.release()&&!two.release()&&!other.release()&&!s.vm.detach());
++        CHECK(!s.tables.retireAfterQuiescence()&&!s.tables.release());
++        CHECK(fixture.live.empty()&&fixture.metadata.empty());
++    }
++    /* One page mapped more often than it can be counted is refused without a trace: the counts before stay, and all of them can go. */
++    {
++        constexpr size_t n=4095;
++        Fixture s;CHECK(exposed(s,n+8,n+8)==kIOReturnSuccess);
++        fixture.next_physical=0x30000000;
++        std::vector<NativeAdrenoMemory> same(n+1);std::vector<uint64_t> handles(n+1);
++        for(auto &m:same) {fixture.next_physical=0x30000000;CHECK(!m.allocate(4096,40,false,4096));}
++        for(size_t i=0;i<n;++i)CHECK(!s.vm.map(&same[i],0,0x800000+i*4096,3,0,2,&handles[i]));
++        CHECK(s.vm.map(&same[n],0,0x800000+n*4096,3,0,2,&handles[n])==kIOReturnNoResources&&!same[n].deviceReferences()&&!s.vm.poisoned());
++        CHECK(!s.vm.unmap(handles[0])&&!s.vm.map(&same[n],0,0x800000+n*4096,3,0,2,&handles[n]));
++        for(size_t i=1;i<=n;++i)CHECK(!s.vm.unmap(handles[i]));
++        CHECK(!s.vm.map(&same[0],0,0x800000,3,1,3,&handles[0])&&!s.vm.unmap(handles[0]));
++        for(auto &m:same)CHECK(!m.release());
++        CHECK(!s.vm.detach()&&!s.tables.retireAfterQuiescence()&&!s.tables.release());
++        CHECK(fixture.live.empty()&&fixture.metadata.empty());
++    }
+     /* A large different-class scattered map: the old preflight did n*n physical
+      * comparisons despite the table updater already having alias scratch. */
+     {
+--- a/tests/XnuMemoryFixture.h
++++ b/tests/XnuMemoryFixture.h
+@@ -89,8 +89,7 @@
+         ++fixture.segment_calls;*length=bytes-offset;
+         uint64_t base=physical_base,physical=base+offset;
+         if(fixture.mode==Scattered || (fixture.mode==ScatterUnlessContiguous && !contiguous)) {
+-            physical=base+2*offset;
+-            if(fixture.mode==ScatterUnlessContiguous)*length=4096;
++            physical=base+2*offset;*length=4096;
+         }
+         if(fixture.mode==Paired)physical=base+offset+((offset/8192)*4096);
+         if(offset==4096) {

@@ -29,6 +29,7 @@ test_env={**os.environ,'ASAN_OPTIONS':'detect_leaks='+('0' if sys.platform=='dar
 for name,sources,args in [
     ('cache-batch',[z/'tests/cache-batch-host.cpp'],[str(a.live_scatter.resolve())] if a.live_scatter else []),
     ('cache-batch-memory',[kit/'NativeAdrenoMemory.cpp',z/'tests/cache-batch-memory-host.cpp'],[]),
+    ('gpu-pool',[kit/'NativeAdrenoMemory.cpp',z/'tests/gpu-pool-host.cpp'],[]),
 ]:
     exe=out/name
     subprocess.run(['clang++',*flags,*map(str,sources),'-o',str(exe)],check=True)

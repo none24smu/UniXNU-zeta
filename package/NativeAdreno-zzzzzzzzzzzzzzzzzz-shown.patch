@@ -1,0 +1,186 @@
+--- a/NativeAdrenoABI.h
++++ b/NativeAdrenoABI.h
+@@ -46,7 +46,7 @@
+ struct NativeAdrenoAbiBoAlloc {
+     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
+     uint32_t align_log2;          /* 12..24 */
+-    uint32_t contiguous;          /* 1 requires one raw physical span; 2: scattered, coherent (NativeAdrenoDeviceCachedCoherent), mapped kIOMapCopybackCache */
++    uint32_t contiguous;          /* 1 requires one raw physical span; 2: scattered, coherent (NativeAdrenoDeviceCachedCoherent), mapped kIOMapCopybackCache; 3: a picture the display can read (below 4 GiB, one piece), refused when none is free */
+ };
+ struct NativeAdrenoAbiBoAllocReply {
+     uint64_t handle;              /* opaque to userspace, nonzero */
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -85,6 +85,7 @@
+ }
+ }
+ size_t NativeAdrenoMemory::poolBytes() {return pool.bytes;}
++bool NativeAdrenoMemory::poolCombined() const {return shown_ || (pooled_ && pool.write_combined);}
+ /* int-152: a user BO's pages changed attribute one pmap_set_cache_attributes call at a time (each walks the page's mappings, flushes the
+  * TLB and cleans the page), on allocation and again on release, under the connection lock: 3 ms a BO on average and 90-130 ms for a
+  * surface-sized one, while every other GPU call of every client waited. The pool is the BOs' own block and nothing else maps it, so
+@@ -137,6 +138,47 @@
+     pool.write_combined=true;
+     return kIOReturnSuccess;
+ }
++/* The display's pictures (see the header). A place's tag is zero while it is free or not yet named; allocation and release run under the
++ * connections' lock, the display's lookup beside them. */
++static struct {unsigned char *virt;uint64_t physical;unsigned count;struct {bool taken;uint32_t tag;size_t bytes;} place[NativeAdrenoMemory::kPicturePlaces];} pictures;
++IOReturn NativeAdrenoMemory::adoptPictures(uint64_t physical,size_t bytes)
++{
++    if(pictures.count)return kIOReturnBusy;
++    const size_t count=bytes/kPictureBytes<kPicturePlaces?bytes/kPictureBytes:kPicturePlaces;
++    if(!physical || !count || (physical&(kPoolBlock-1)) || physical>=UINT64_C(1)<<32 || bytes>(UINT64_C(1)<<32)-physical)return kIOReturnBadArgument;
++    if(physical<gPhysBase+gPhysSize && physical+bytes>gPhysBase)return kIOReturnBadArgument;   /* the VM's own pages */
++    pictures.virt=reinterpret_cast<unsigned char *>(ml_io_map_wcomb((uintptr_t)physical,count*kPictureBytes));
++    if(!pictures.virt)return kIOReturnNoMemory;
++    pictures.physical=physical;pictures.count=(unsigned)count;
++    return kIOReturnSuccess;
++}
++IOReturn NativeAdrenoMemory::allocatePicture(size_t bytes)
++{
++    if(descriptor_ || spans_ || quarantined_)return kIOReturnBusy;
++    if(!bytes || (bytes&4095) || bytes>kPictureBytes)return kIOReturnBadArgument;
++    unsigned at=0;while(at<pictures.count && pictures.place[at].taken)++at;
++    if(at>=pictures.count)return kIOReturnNoResources;
++    spans_=IONewData(NativeAdrenoPhysicalSpan,1);
++    if(!spans_)return kIOReturnNoMemory;
++    const size_t offset=at*kPictureBytes;
++    span_capacity_=1;span_count_=1;spans_[0]={0,pictures.physical+offset,bytes};
++    mapping_=pictures.virt+offset;bytes_=bytes;pooled_=true;shown_=(uint8_t)(at+1);prepared_=true;
++    pictures.place[at].bytes=bytes;pictures.place[at].taken=true;
++    bzero(mapping_,bytes);
++#if defined(__aarch64__)
++    __asm__ volatile("dsb sy":::"memory");
++#endif
++    return kIOReturnSuccess;
++}
++void NativeAdrenoMemory::namePicture(uint32_t tag) {if(shown_)__atomic_store_n(&pictures.place[shown_-1].tag,tag,__ATOMIC_RELEASE);}
++uint64_t NativeAdrenoMemory::pictureAddress(uint32_t tag,size_t *bytes)
++{
++    if(tag)for(unsigned i=0;i<pictures.count;++i)if(__atomic_load_n(&pictures.place[i].tag,__ATOMIC_ACQUIRE)==tag) {
++        if(bytes)*bytes=pictures.place[i].bytes;
++        return pictures.physical+i*kPictureBytes;
++    }
++    return 0;
++}
+ /* A refused allocation, by its step (1 no descriptor, 2 not wired, 3 no span table, 4 pages out of reach): the board notes what memory looked like. */
+ extern "C" {void (*native_adreno_alloc_failed)(unsigned step);}
+ static void allocationFailed(unsigned step) {if(native_adreno_alloc_failed)native_adreno_alloc_failed(step);}
+@@ -291,7 +333,7 @@
+ {
+     if(!(descriptor_ || pooled_) || imported_ || !prepared_ || quarantined_ || device_references_ || write_combined_ || !span_count_)
+         return kIOReturnNotReady;
+-    if(pooled_ && pool.write_combined) {write_combined_=true;return kIOReturnSuccess;}
++    if(poolCombined()) {write_combined_=true;return kIOReturnSuccess;}
+     IOReturn status=maintain(0,bytes_,NativeAdrenoCleanInvalidate);
+     if(status)return status;
+     status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,true);
+@@ -300,7 +342,7 @@
+ }
+ IOReturn NativeAdrenoMemory::makeDeviceOnly()
+ {
+-    if(pooled_ && pool.write_combined)return makeWriteCombined();
++    if(poolCombined())return makeWriteCombined();
+     if(!(descriptor_ || pooled_) || imported_ || !prepared_ || quarantined_ || device_references_ || write_combined_ || !span_count_)
+         return kIOReturnNotReady;
+     const IOReturn status=maintain(0,bytes_,NativeAdrenoCleanInvalidate);
+@@ -327,7 +369,7 @@
+ {
+     native_adreno_trace_stage=30;
+     if(device_references_ || quarantined_)return kIOReturnBusy;
+-    if(write_combined_ && pooled_ && pool.write_combined)write_combined_=false;   /* the pool's pages keep the attribute */
++    if(write_combined_ && poolCombined())write_combined_=false;   /* the pool's pages keep the attribute */
+     if(write_combined_) {
+         /* The pages go back to the VM cacheable, as they came. */
+         const IOReturn status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,false);
+@@ -354,6 +396,10 @@
+         descriptor_->release();descriptor_=nullptr;
+         native_adreno_trace_stage=34;
+     }
++    if(shown_) {
++        auto &place=pictures.place[shown_-1];
++        __atomic_store_n(&place.tag,0,__ATOMIC_RELEASE);place.taken=false;shown_=0;pooled_=prepared_=false;
++    }
+     if(pooled_) {poolGive(pool_offset_,bytes_);pooled_=false;prepared_=false;pool_offset_=0;}
+     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+     mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=device_only_=false;
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -46,6 +46,8 @@
+     bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false,device_only_=false;
+     bool clean_later_=false;
+     size_t pool_offset_=0;
++    uint8_t shown_=0;             /* 1 + its place in the pictures' memory (adoptPictures) */
++    bool poolCombined() const;
+     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+     IOReturn maintain(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+ public:
+@@ -74,6 +76,14 @@
+      * the board. Before the first allocation; reservePool and writeCombinePool then have nothing to do. */
+     static IOReturn adoptPool(uint64_t physical,size_t bytes);
+     static size_t poolBytes();
++    /* Memory for the pictures the display reads by itself: DRAM below 4 GiB the kernel does not manage (the display takes 32-bit physical
++     * addresses, each picture one piece), cut into places of kPictureBytes, write-combined for good. The board calls it once, before the first
++     * allocatePicture; `tag` names the picture (the low 31 bits of its handle) for pictureAddress, which needs no lock. */
++    static constexpr size_t kPictureBytes=22u<<20,kPicturePlaces=8;
++    static IOReturn adoptPictures(uint64_t physical,size_t bytes);
++    IOReturn allocatePicture(size_t bytes);
++    void namePicture(uint32_t tag);
++    static uint64_t pictureAddress(uint32_t tag,size_t *bytes);
+     /* The whole pool write-combined once, for good: a pooled BO then takes no page-attribute change on allocation or release.
+      * Board only, after reservePool, when user BOs are write-combined. */
+     static IOReturn writeCombinePool();
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -64,6 +64,8 @@
+ extern "C" int boot_log_export_put(uint32_t generation,uint32_t total,uint32_t offset,const void *data,uint32_t size) __attribute__((weak_import));
+ extern "C" {volatile uint32_t native_adreno_export_stats[4];}   /* [0] pieces taken, [1] refused, [2] last generation, [3] its total bytes */
+ extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
++/* The picture the next completed swap shows, read by the display as it lies in memory (0: the scanout copy, as ever). */
++extern "C" void native_legacy_show_picture(uint64_t physical,uint64_t bytes) __attribute__((weak_import));
+ extern "C" void native_gop_gpu_drained_client_gone(void) __attribute__((weak_import));
+ 
+ /* Mailbox: a last-resort command channel for a sandbox that admits no external-method selector at all. It is one shared page (memory
+@@ -453,6 +455,13 @@
+ }
+ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
+ {
++    if(method==NativeAdrenoHandoffBase+3 && native_legacy_show_picture && input && input_size==16) {
++        /* NGPComplete {sequence, status, picture}: the picture's tag, from vkGetMemoryFdKHR. */
++        uint32_t words[4];memcpy(words,input,sizeof words);
++        size_t bytes=0;const uint64_t at=words[2]?0:NativeAdrenoMemory::pictureAddress(words[3],&bytes);
++        if(words[3] && !words[2] && !at)return kIOReturnNotFound;   /* the swap stays the caller's to complete */
++        native_legacy_show_picture(at,bytes);
++    }
+     if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast)
+         return native_gop_handoff_call(method-NativeAdrenoHandoffBase,current_task(),input,input_size,output,output_size);
+     if(method==NativeAdrenoExportMethod) {
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -181,7 +181,7 @@
+     if(!open_)return kIOReturnNotReady;
+     const uint64_t limit=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
+     if(!request->bytes || (request->bytes&4095) || request->bytes>limit ||
+-        request->align_log2<12 || request->align_log2>24 || request->contiguous>2 ||
++        request->align_log2<12 || request->align_log2>24 || request->contiguous>3 ||
+         (request->contiguous==2 && !native_adreno_io_coherent))
+         return kIOReturnBadArgument;
+     const uint64_t began=mach_absolute_time();
+@@ -196,6 +196,8 @@
+     const bool device_only=request->contiguous!=2 && native_adreno_wc_enabled;
+     entry->memory.cleanLater(device_only);
+     IOReturn status=kIOReturnUnsupported;
++    /* A picture the display reads by itself. The client asks for ordinary memory when no place is left. */
++    if(request->contiguous==3 && (status=entry->memory.allocatePicture((size_t)request->bytes)))return status;
+     const bool prefer_contiguous=native_adreno_contiguous_first && request->contiguous==0 && request->bytes>=NativeAdrenoClientContiguousFirstBytes;
+     if(prefer_contiguous) {
+         status=entry->memory.allocate((size_t)request->bytes,output_bits_,true,(size_t)request->bytes,true);
+@@ -224,6 +226,7 @@
+         return status==kIOReturnUnsupported?kIOReturnUnsupported:status;
+     }
+     name(*entry);
++    entry->memory.namePicture((uint32_t)entry->handle&0x7fffffffu);
+     entry->mapped=0;entry->iova=0;entry->mapped_state=false;entry->coherent=request->contiguous==2;
+     reply->handle=entry->handle;
+     if(request->bytes>=kTraceBufferBytes)kernel_debug(kTraceBufferMade,(uintptr_t)request->bytes,(uintptr_t)(mach_absolute_time()-began),(uintptr_t)entry->handle,0,0);

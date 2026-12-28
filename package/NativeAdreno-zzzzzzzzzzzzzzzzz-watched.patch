@@ -1,0 +1,179 @@
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -82,6 +82,8 @@
+      * publishForDevice/acquireDeviceWrites have nothing to do for this object. Spans and PA bounds are checked as for allocate. */
+     IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget);
+     bool imported() const {return imported_!=nullptr;}
++    /* No CPU cache holds its pages while it is mapped: publishForDevice() and acquireDeviceWrites() have nothing to do. */
++    bool uncached() const {return !imported_ && (device_only_ || write_combined_);}
+     /* An import of memory the owner maps read-only (the kernel could pin it for reading only): the GPU may read it, never write it. */
+     bool readOnly() const {return read_only_;}
+     /* After allocate(), before any device or client mapping: cleans and invalidates the pages and makes every CPU mapping of them
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -194,14 +194,16 @@
+             native_adreno_wc_distrusted=native_adreno_coherence[0]+1;
+         }
+     }
+-    (void)vm_->sampleWord(buffers[0].iova,&cached,&before);
++    /* A record for a stall, each a walk over every mapping: of the first submissions and then of every 64th. */
++    const bool sampled=native_adreno_coherence[0]<16 || !(native_adreno_coherence[0]&63);
++    if(sampled)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
+     uint64_t phase=mach_absolute_time();
+     IOReturn status=vm_->publishMapped();
+     spent(2,phase);
+     if(!status) {
+-        (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
++        if(sampled)(void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
+         native_adreno_coherence[0]=native_adreno_coherence[0]+1;
+-        native_adreno_coherence[1]=cached;native_adreno_coherence[2]=before;native_adreno_coherence[3]=after;
++        if(sampled) {native_adreno_coherence[1]=cached;native_adreno_coherence[2]=before;native_adreno_coherence[3]=after;}
+         if(cached!=before || before!=after) {
+             if(!native_adreno_coherence[4]) {
+                 native_adreno_coherence[5]=cached;native_adreno_coherence[6]=before;native_adreno_coherence[7]=after;
+@@ -218,7 +220,7 @@
+     }
+     {
+         const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28];
+-        (void)vm_->peekWords(buffers[0].iova,head,28);
++        (void)vm_->peekMapped(buffers[0].handle,buffers[0].iova,head,28);
+         native_adreno_ib_log[slot][0]=ring_->lastSubmitted()+1;native_adreno_ib_log[slot][1]=(uint32_t)buffers[0].iova;
+         native_adreno_ib_log[slot][2]=(uint32_t)(buffers[0].iova>>32);native_adreno_ib_log[slot][3]=(uint32_t)buffers[0].bytes;
+         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -169,6 +169,11 @@
+     params->flags=NativeAdrenoParamsHostImport;params->max_bo_bytes=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
+     return kIOReturnSuccess;
+ }
++/* Marks for XNU's event recorder, nothing while it is off: a large buffer made (bytes, ticks it took, its handle) or given back. */
++extern "C" void kernel_debug(uint32_t debugid,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t);
++extern "C" uint64_t mach_absolute_time(void);
++enum:uint32_t {kTraceBufferMade=0xa0010010,kTraceBufferFreed=0xa0010014};
++static const size_t kTraceBufferBytes=1u<<20;
+ IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
+     NativeAdrenoAbiBoAllocReply *reply)
+ {
+@@ -179,6 +184,7 @@
+         request->align_log2<12 || request->align_log2>24 || request->contiguous>2 ||
+         (request->contiguous==2 && !native_adreno_io_coherent))
+         return kIOReturnBadArgument;
++    const uint64_t began=mach_absolute_time();
+     Entry *entry=free();
+     if(!entry) {
+         noteAllocFailure(kIOReturnNoResources,1,liveObjects(),request,window_peak_,this);
+@@ -220,6 +226,7 @@
+     name(*entry);
+     entry->mapped=0;entry->iova=0;entry->mapped_state=false;entry->coherent=request->contiguous==2;
+     reply->handle=entry->handle;
++    if(request->bytes>=kTraceBufferBytes)kernel_debug(kTraceBufferMade,(uintptr_t)request->bytes,(uintptr_t)(mach_absolute_time()-began),(uintptr_t)entry->handle,0,0);
+     return kIOReturnSuccess;
+ }
+ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request,void *task,
+@@ -294,8 +301,10 @@
+         if(unmap)return unmap;
+         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
+     }
++    const size_t bytes=entry->memory.bytes();
+     const IOReturn release=entry->memory.release();
+     if(release)return release;
++    if(bytes>=kTraceBufferBytes)kernel_debug(kTraceBufferFreed,(uintptr_t)bytes,0,(uintptr_t)request->handle,0,0);
+     clear(*entry);
+     return kIOReturnSuccess;
+ }
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -273,6 +273,7 @@
+     else {
+         checked=memory->publishForDevice(0,memory->bytes(),permissions&ArmSmmu4KWrite,distrust_write_combined_);
+         if(checked)return fail(ArmSmmu4KIoError);
++        if(!memory->uncached()) {record->watched=true;++watched_;}
+     }
+     clock.lap(0,2);
+     /* Every span in one table transaction, staged in the table's free tail (preflight checked the room). */
+@@ -288,6 +289,7 @@
+     if(status==ArmSmmu4KCapacity && !update.must_retain_resources) {
+         /* No leaf table left for a block of the range: nothing was changed, so the memory is simply not mapped. */
+         if(memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
++        if(record->watched)--watched_;
+         *record={};record->next_free=free_slot_;free_slot_=(uint32_t)(record-mappings_)+1;--objects_;
+         pages_.remove(memory->spans(),memory->spanCount());
+         refused_={refused_.count+1,UINT32_MAX,memory->bytes(),memory->spanCount(),spanCount(),objects_};
+@@ -340,6 +342,7 @@
+     clock.lap(1,4);
+     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
+     clock.lap(1,5);clock.done(1,record->memory->bytes());
++    if(record->watched)--watched_;
+     *record={};record->next_free=free_slot_;free_slot_=(uint32_t)(record-mappings_)+1;
+     --objects_;result_.complete=true;return kIOReturnSuccess;
+ }
+@@ -370,9 +373,11 @@
+ IOReturn NativeAdrenoVm::publishMapped()
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+-    for(size_t i=0;i<used_slots_;++i) {
++    size_t left=distrust_write_combined_?SIZE_MAX:watched_;
++    for(size_t i=0;i<used_slots_ && left;++i) {
+         const Mapping &m=mappings_[i];
+-        if(!m.memory)continue;
++        if(!m.memory || (!distrust_write_combined_ && !m.watched))continue;
++        --left;
+         if(coherentMapping(m.writeback)) {native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;continue;}
+         if(m.memory->publishForDevice(0,m.memory->bytes(),true,distrust_write_combined_))return fail(ArmSmmu4KIoError);
+     }
+@@ -381,8 +386,11 @@
+ IOReturn NativeAdrenoVm::acquireImported()
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+-    for(size_t i=0;i<used_slots_;++i) {
++    size_t left=watched_;
++    for(size_t i=0;i<used_slots_ && left;++i) {
+         const Mapping &m=mappings_[i];
++        if(!m.watched)continue;
++        --left;
+         if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
+         if(coherentMapping(m.writeback)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
+         if(m.memory->acquireDeviceWrites(0,m.memory->bytes()))return fail(ArmSmmu4KIoError);
+@@ -473,6 +481,14 @@
+     }
+     return kIOReturnBadArgument;
+ }
++IOReturn NativeAdrenoVm::peekMapped(uint64_t handle,uint64_t iova,uint32_t *out,size_t count)
++{
++    if(!out || !attached_ || poisoned_)return kIOReturnBadArgument;
++    for(size_t k=0;k<count;++k)out[k]=0;
++    const Mapping *m=find(handle);
++    if(!m || iova<m->iova || iova-m->iova>=m->memory->bytes())return kIOReturnBadArgument;
++    return m->memory->peek((size_t)(iova-m->iova),out,count)?kIOReturnSuccess:kIOReturnBadArgument;
++}
+ IOReturn NativeAdrenoVm::holdJob(uint64_t handle)
+ {
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -47,6 +47,7 @@
+         size_t spans=0,mapped_spans=0;
+         unsigned permissions=0,writeback=0,shareability=0,jobs=0;
+         uint32_t next_free=0;   /* a free record: the next one's slot + 1 */
++        bool watched=false;     /* its pages may be in CPU caches: maintained around each submission */
+     };
+     Mapping *mappings_=nullptr;
+     NativeAdrenoVmRegion regions_[2]{};
+@@ -59,6 +60,8 @@
+     unsigned budget_=0;
+     uint64_t next_handle_=1;
+     size_t used_slots_=0;                 /* records ever used: every live one is below */
++    size_t watched_=0;                    /* the records marked so. A render server maps thousands of BOs and none of them is one: walking
++                                           * them all four times took a third of each submission. */
+     uint32_t free_slot_=0;                /* the free records below used_slots_: slot + 1 of the first */
+     /* What each 4 KiB page of physical memory is mapped as: its cache/shareability/privilege class and how often, tables of a GiB each
+      * made when first needed. A page has one class at a time. */
+@@ -148,6 +151,8 @@
+     IOReturn describe(uint64_t handle,uint64_t *iova,size_t *bytes,unsigned *permissions) const;
+     /* Up to `count` dwords of a mapped kernel-owned BO at a GPU address (through the kernel's own mapping), for the board log. */
+     IOReturn peekWords(uint64_t iova,uint32_t *out,size_t count) const;
++    /* The same of a mapping the caller names, without looking for it. */
++    IOReturn peekMapped(uint64_t handle,uint64_t iova,uint32_t *out,size_t count);
+     /* Only a scheduler's actual successful GPU completion may call this.
+      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */
+     IOReturn retireJobAfterCompletion(uint64_t handle);

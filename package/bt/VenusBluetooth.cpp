@@ -7,6 +7,7 @@
 #include <libkern/c++/OSData.h>
 
 extern "C" bool VenusBluetoothIdentity(const uint8_t *address, bool ready);
+extern "C" void VenusBluetoothNode(void);
 class VenusBluetooth : public IOService {
     OSDeclareDefaultStructors(VenusBluetooth);
 };
@@ -36,14 +37,14 @@ bool VenusBluetoothIdentity(const uint8_t *address, bool ready) {
             OSSafeReleaseNULL(name); OSSafeReleaseNULL(compatible);
             armio->release(); made->release(); return false;
         }
+        made->setProperty("device_type", name);
         made->setProperty("name", name); made->setProperty("compatible", compatible);
         name->release(); compatible->release();
         made->setProperty("local-mac-address", public_order, sizeof(public_order));
-        /* Native iOS 16.5 transport selection maps 1 to ordinary H4. Its
-         * default 3 is the Broadcom-specific H4BC protocol, which this real
-         * Qualcomm transport does not implement. The property is CFData. */
-        uint32_t h4_encoding = 1;
-        made->setProperty("transport-encoding", &h4_encoding, sizeof(h4_encoding));
+        /* 9, "APPLE PCIE", what the iPhone Duo's device tree says: bluetoothd then drives the radio as that phone's own,
+         * through the services of Centauri.cpp. */
+        uint32_t encoding = 9;
+        made->setProperty("transport-encoding", &encoding, sizeof(encoding));
         made->setProperty("VenusTransportReady", ready);
         if (!made->attach(platform)) { armio->release(); made->release(); return false; }
         if (!made->attachToParent(armio, gIODTPlane) || !made->start(platform)) {
@@ -58,4 +59,19 @@ bool VenusBluetoothIdentity(const uint8_t *address, bool ready) {
         identity->setProperty("VenusTransportReady", ready);
     }
     return true;
+}
+
+/* Before the first program runs, as /arm-io/bluetooth of an iPhone's device tree: bluetoothd ends itself when the node is not there, and
+ * is started again only later. The address is the one of the device tree (/chosen mac-address-bluetooth0) until the radio has told its own. */
+void VenusBluetoothNode(void) {
+    if (identity) return;
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    OSData *address = chosen ? OSDynamicCast(OSData, chosen->getProperty("mac-address-bluetooth0")) : NULL;
+    if (address && address->getLength() == 6) {
+        const uint8_t *a = (const uint8_t *)address->getBytesNoCopy();
+        uint8_t radio_order[6];
+        for (unsigned i = 0; i < 6; i++) radio_order[i] = a[5 - i];
+        (void)VenusBluetoothIdentity(radio_order, false);
+    }
+    OSSafeReleaseNULL(chosen);
 }

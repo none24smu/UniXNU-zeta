@@ -60,7 +60,6 @@ static void write_register(vm_offset_t base, unsigned offset, uint32_t value) {
 static vm_offset_t emergency_pins;
 static bool emergency_radio;
 static bool bt_stop_requested, bt_worker_active;
-static int native_receive(void *, const uint8_t *, size_t);
 void venus_bluetooth_quiesce(void) {
     __atomic_store_n(&bt_stop_requested, true, __ATOMIC_RELEASE);
     vm_offset_t pins = __atomic_load_n(&emergency_pins, __ATOMIC_ACQUIRE);
@@ -145,7 +144,6 @@ static int identification_event(void *context, const uint8_t *p, size_t size) {
             redwood_tl("bt-venus: controller diagnostic ACL separated; payload omitted\n");
         return 0;
     }
-    if (state->native) return native_receive(context, p, size);
     struct venus_bt_version version;
     state->events++;
     /* Once a host has closed, old ACL/SCO/ISO traffic belongs to that dead
@@ -402,7 +400,10 @@ static bool identify_controller(vm_offset_t gcc, vm_offset_t pins, vm_offset_t s
     write_register(se, 0x268, 8); write_register(se, 0x28c, 8); write_register(se, 0x26c, 0);
     write_register(se, 0x2a4, 0); write_register(se, 0x2a8, 0); write_register(se, 0x2ac, 0);
     write_register(se, 0x294, 160); write_register(se, 0x80c, 1);
-    write_register(se, 0x810, 1); write_register(se, 0x814, 2);
+    /* The receive marks of the stock driver (msm_geni_serial.c: rx_wm = depth / 2, rx_rfr = depth - 2): an interrupt for half a FIFO,
+     * the last few bytes after the silence set above; the controller is held off only when the FIFO is all but full. */
+    const uint32_t depth = read_register(se, 0xe28) >> 16 & 0x3f;
+    write_register(se, 0x810, depth >= 8 ? depth / 2 : 1); write_register(se, 0x814, depth >= 8 ? depth - 2 : 2);
     write_register(se, 0x618, 0xffffffff); write_register(se, 0x648, 0xffffffff);
     /* Venus Android BT DT: S11B 1012 mV, S1C 1900–1952,
      * S12B 1350–1360, L7E 2800. Use the already verified Venus Wi-Fi

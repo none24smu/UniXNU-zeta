@@ -70,6 +70,7 @@
 #include <sys/uio.h>
 #include <sys/systm.h>
 #include "ZetaBattery.h"
+#include "ZetaScm.h"
 
 extern void IOSleep(unsigned int milliseconds);
 
@@ -421,7 +422,6 @@ step_mailbox(void)
 #define SCM_ONE_VALUE           1
 #define SCM_THREE_VALUES        3
 #define SCM_VALUE_AND_BUFFER    (2 | 2 << 6)
-#define SCM_INTERRUPTED         1
 
 static LCK_MTX_DECLARE(dsp_lock, &adsp_lock_group);
 static bool rails_asked;
@@ -436,33 +436,16 @@ static void battmgr_stop(void);
 static int32_t
 scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
 {
-	uint64_t session = 0;
+	int64_t result;
 
 	function |= SCM_64 | SCM_SIP;
 	printf("adsp: %u: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", step, what, function, first,
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
-	for (int i = 0; i < 100; i++) {
-		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
-		register uint64_t x1 __asm__("x1") = arguments;
-		register uint64_t x2 __asm__("x2") = first;
-		register uint64_t x3 __asm__("x3") = second;
-		register uint64_t x4 __asm__("x4") = third;
-		register uint64_t x5 __asm__("x5") = 0;
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0;
-
-		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
-		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		session = x6;
-		if (x0 != SCM_INTERRUPTED) {
-			printf("adsp: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
-			*answer = x1;
-			return (int32_t)x0;
-		}
-	}
-	printf("adsp: %u: TrustZone keeps saying the call was interrupted\n", step);
-	return -1;
+	*answer = 0;
+	result = zeta_scm_call(function, arguments, first, second, third, answer);
+	printf("adsp: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)result, *answer);
+	return (int32_t)result;
 }
 
 static uint32_t
@@ -1179,6 +1162,8 @@ zeta_steps_thread(__unused void *parameter, __unused wait_result_t result)
  *   adsp keep     keep the DSP up after a partial run
  *   adsp stop     the battery manager, then the DSP, off
  *   adsp status   what has been done
+ *   adsp ask OPCODE BATTERY PROPERTY [VALUE]   one question to the battery manager
+ *   adsp port [COMMAND]   the USB-C port's state, or one UCSI command to it
  * Output: the kernel log (the USB log capture), lines beginning "adsp:" and "battmgr:".
  */
 int
@@ -1195,6 +1180,28 @@ zeta_adsp_shell(int argc, char **argv)
 		keep = true;
 		printf("adsp: the DSP will be kept up after a partial run\n");
 		return 0;
+	}
+	if (argc >= 5 && strcmp(argv[1], "ask") == 0) {
+		battmgr_asked.opcode = (uint32_t)strtoul(argv[2], NULL, 0);
+		for (int i = 0; i < 3; i++) {
+			battmgr_asked.words[i] = argc > 3 + i ? (uint32_t)strtoul(argv[3 + i], NULL, 0) : 0;
+		}
+		battmgr_asked.wanted = true;
+		for (unsigned ms = 0; ms < 4000 && battmgr_asked.wanted; ms += 10) {
+			sleep_ms(10);
+		}
+		return battmgr_asked.wanted ? ETIMEDOUT : 0;
+	}
+	if (argc >= 2 && strcmp(argv[1], "port") == 0) {
+		if (argc == 2) {
+			port_tell();
+			return 0;
+		}
+		ucsi_asked = strtouq(argv[2], NULL, 0);
+		for (unsigned ms = 0; ms < 8000 && ucsi_asked != 0; ms += 10) {
+			sleep_ms(10);
+		}
+		return ucsi_asked != 0 ? ETIMEDOUT : 0;
 	}
 	if (argc >= 2 && strcmp(argv[1], "status") == 0) {
 		printf("adsp: step %u, started %d, link %d, running %d, %u firmware files held; %s\n", step, dsp_started, link_runs,

@@ -525,22 +525,18 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 #define BATTMGR_BATTERY_SET     0x31
 #define BATTMGR_USB_GET         0x32
 #define BATTMGR_USB_SET         0x33
-#define BATTMGR_XM_GET          0x50
-#define BATTMGR_XM_SET          0x51
-#define XM_PROP_INPUT_SUSPEND   44
-#define XM_PROP_MTBF_CURRENT    69              /* mA; also sets FCC; 0 restores the defaults */
+/* The numbers of the Duo 2's own driver, qti_battery_charger.c (enum battery_property_id). */
 #define BATT_STATUS             0               /* 1 charging, 2 discharging, 3 not charging, 4 full */
 #define BATT_HEALTH             1
 #define BATT_PRESENT            2
 #define BATT_CAPACITY           4
 #define BATT_VOLT_NOW           7
 #define BATT_CURR_NOW           9
-#define BATT_CONSTANT_CURRENT   12              /* constant charge current (FCC), uA */
-#define BATT_TEMP               13              /* hundredths of a degree */
-#define BATT_CHG_COUNTER        15
-#define BATT_CYCLE_COUNT        16
-#define BATT_CHG_FULL_DESIGN    17
-#define BATT_CHG_FULL           18
+#define BATT_TEMP               12              /* hundredths of a degree */
+#define BATT_CHG_COUNTER        14
+#define BATT_CYCLE_COUNT        15
+#define BATT_CHG_FULL_DESIGN    16
+#define BATT_CHG_FULL           17
 #define USB_ONLINE              0
 #define USB_VOLT_NOW            1               /* uV */
 #define USB_CURR_NOW            3               /* uA */
@@ -561,11 +557,28 @@ static struct {
 	volatile bool runs;
 } battmgr;
 
-static uint32_t battmgr_period_ms = 1000, battmgr_plug_ms = 250;
-static uint32_t battmgr_sdp_icl, battmgr_usb_type, battmgr_fcc, battmgr_sdp_ma = 0;   /* zeta: no charger writes unless batt_sdp_ma= asks (mars: 900) */
-static uint32_t battmgr_usb_prop = 0xffffffffu, battmgr_usb_val;
-static uint32_t battmgr_bat_prop = 0xffffffffu, battmgr_bat_val;
-static uint32_t battmgr_xm_prop = 0xffffffffu, battmgr_xm_val, battmgr_toggle_suspend;
+/* Microsoft's own requests: each pack's gauge, and values of 280 bytes (qti_battery_charger.c, "MSCHANGE") */
+#define MS_PACK_GET(index)      (0x81u + 2 * (index))
+#define MS_VALUE_GET            0x85
+#define MS_VALUE_SET            0x86
+#define MS_OS_MODE              0
+#define MS_TELEMETRY            11
+#define MS_BLOCK                280
+
+struct battmgr_block_message {
+	uint32_t owner, type, opcode, words[3];         /* asked: battery, property, value; answered: property, value (length), result */
+	uint8_t block[MS_BLOCK];
+};
+static uint8_t battmgr_block[MS_BLOCK];
+/* a question from the kernel shell, asked by the battery manager's thread */
+static struct {
+	volatile bool wanted;
+	uint32_t opcode, words[3];
+} battmgr_asked;
+
+#include "ZetaUcsi.inc"
+
+static uint32_t battmgr_period_ms = 10000, battmgr_plug_ms = 1000;   /* asking wakes the DSP; it tells of changes itself */
 
 static void
 battmgr_input(const uint8_t *data, uint32_t length)
@@ -574,6 +587,9 @@ battmgr_input(const uint8_t *data, uint32_t length)
 
 	bzero(&m, sizeof(m));
 	memcpy(&m, data, length < sizeof(m) ? length : sizeof(m));
+	if (port_input(data, length)) {
+		return;
+	}
 	if (m.owner != BATTMGR_OWNER || length < 12) {
 		if (battmgr.notices < 8) {
 			printf("adsp: battmgr: < %u bytes of owner %u, type %u, opcode %#x: not the battery manager's\n", length, m.owner,
@@ -588,6 +604,9 @@ battmgr_input(const uint8_t *data, uint32_t length)
 		}
 		return;
 	}
+	if (m.opcode == MS_VALUE_GET && length >= sizeof(struct battmgr_block_message)) {
+		memcpy(battmgr_block, data + __builtin_offsetof(struct battmgr_block_message, block), MS_BLOCK);
+	}
 	battmgr.opcode = m.opcode;
 	battmgr.property = m.words[0];
 	battmgr.value = m.words[1];
@@ -598,12 +617,19 @@ battmgr_input(const uint8_t *data, uint32_t length)
 
 /* One property request and its answer waited for (a second at most); one thread asks at a time. */
 static bool
-battmgr_request(uint32_t opcode, uint32_t property, uint32_t value, uint32_t *out, uint32_t *result_out)
+battmgr_request_of(uint32_t battery, uint32_t opcode, uint32_t property, uint32_t value, uint32_t *out, uint32_t *result_out)
 {
-	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, value } };
+	static struct battmgr_block_message q;          /* (one thread) */
 	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
 
-	if (glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
+	bzero(&q, sizeof(q));
+	q.owner = BATTMGR_OWNER;
+	q.type = BATTMGR_REQUEST;
+	q.opcode = opcode;
+	q.words[0] = battery;
+	q.words[1] = property;
+	q.words[2] = value;
+	if (glink_send(&glink.channel[CHANNEL_PMIC], &q, opcode == MS_VALUE_GET || opcode == MS_VALUE_SET ? sizeof(q) : sizeof(struct battmgr_message)) != 0) {
 		return false;
 	}
 	for (unsigned ms = 0; ms < 1000; ms++) {
@@ -629,125 +655,55 @@ battmgr_request(uint32_t opcode, uint32_t property, uint32_t value, uint32_t *ou
 }
 
 static bool
-battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
+battmgr_request(uint32_t opcode, uint32_t property, uint32_t value, uint32_t *out, uint32_t *result_out)
 {
-	return battmgr_request(opcode, property, 0, value, NULL);
+	return battmgr_request_of(0, opcode, property, value, out, result_out);
+}
+
+/* Each pack's own gauge. What changes slowly, and the long block, only when all is wanted. */
+static void
+battmgr_packs(bool all)
+{
+	static struct zeta_battery_pack packs[ZETA_BATTERY_PACKS];
+	static bool told;
+	bool any = false;
+
+	for (unsigned i = 0; i < ZETA_BATTERY_PACKS; i++) {
+		struct zeta_battery_pack *p = &packs[i];
+		uint32_t value = 0;
+
+		p->size = sizeof(*p);
+		for (uint32_t k = 0; k < 10; k++) {
+			if (!all && k != 0 && k != 1 && k != 2 && k != 4 && k != 5 && k != 6) {
+				continue;
+			}
+			if (battmgr_request_of(i, MS_PACK_GET(i), k, 0, &value, NULL)) {
+				p->values[k] = (int32_t)value;
+				p->good |= 1u << k;
+			} else {
+				p->good &= ~(1u << k);
+			}
+		}
+		if (all && battmgr_request_of(i, MS_VALUE_GET, MS_TELEMETRY, 0, &value, NULL) && value <= MS_BLOCK) {
+			p->block_size = value;
+			memcpy(p->block, battmgr_block, MS_BLOCK);
+		}
+		if (p->good != 0) {
+			any = true;
+			zeta_battery_pack_report(i, p);
+		}
+	}
+	if (!told) {
+		told = true;
+		tell("adsp: battmgr: the two packs %s (%#x, %#x; blocks of %u and %u bytes)\n", any ? "answer" : "DO NOT ANSWER", packs[0].good,
+		    packs[1].good, packs[0].block_size, packs[1].block_size);
+	}
 }
 
 static bool
-battmgr_set(uint32_t opcode, uint32_t property, uint32_t value, uint32_t *result_out)
+battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 {
-	return battmgr_request(opcode, property, value, NULL, result_out);
-}
-
-/* What the charger is told for a computer's port (SDP): the firmware caps SDP's input current at
- * 500 mA, less than iOS draws. The DSP's Xiaomi property XM_PROP_MTBF_CURRENT (69, milliamps,
- * accepted 0..2000) raises both the USB input current limit and the battery constant current to
- * the value given (900 mA on a USB 3 SDP port); 0 puts both back to the firmware's defaults.
- * batt_usb_type and batt_sdp_icl are older diagnostics for the standard USB properties. */
-static struct {
-	bool was_online, extra_done;
-	unsigned spoof_tries, icl_tries, fcc_tries;
-	bool spoof_dead, icl_dead, fcc_dead;
-	uint32_t icl_type, seen_type, seen_icl, seen_fcc;
-	uint32_t mtbf_sent;             /* the SDP limit last given to the DSP */
-	unsigned mtbf_tries;
-	bool mtbf_dead;
-} control;
-
-static void
-battmgr_control(uint32_t usb, uint32_t type, uint32_t icl, uint32_t fcc)
-{
-	uint32_t result = 0;
-	bool ok;
-
-	if (!usb) {
-		if (control.mtbf_sent != 0 && control.mtbf_sent != ~0u) {
-			ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_MTBF_CURRENT, 0, &result);
-			tell("adsp: battmgr: SDP input current limit cleared: %s, result %u\n", ok ? "accepted" : "REFUSED", result);
-			control.mtbf_sent = 0;
-		}
-		control.was_online = false;
-		control.extra_done = false;
-		control.spoof_tries = control.icl_tries = control.fcc_tries = control.mtbf_tries = 0;
-		control.spoof_dead = control.icl_dead = control.fcc_dead = control.mtbf_dead = false;
-		control.icl_type = control.seen_type = control.seen_icl = control.seen_fcc = ~0u;
-		return;
-	}
-	control.was_online = true;
-	{
-		uint32_t want = type == 1 ? battmgr_sdp_ma : 0;
-
-		if (!control.mtbf_dead && control.mtbf_sent != want) {
-			ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_MTBF_CURRENT, want, &result);
-			tell("adsp: battmgr: SDP input current limit %u mA (type %u): %s, result %u\n", want, type,
-			    ok ? "accepted" : "REFUSED", result);
-			if (ok) {
-				control.mtbf_sent = want;
-				control.mtbf_tries = 0;
-			} else if (++control.mtbf_tries >= 3) {
-				control.mtbf_dead = true;
-			}
-		}
-	}
-	if (type != control.icl_type) {
-		control.icl_type = type;
-		control.icl_tries = 0;
-		control.icl_dead = false;
-	}
-	if (battmgr_usb_type != 0 && type != battmgr_usb_type && !control.spoof_dead && control.spoof_tries < 3) {
-		control.spoof_tries++;
-		ok = battmgr_set(BATTMGR_USB_SET, USB_ADAP_TYPE, battmgr_usb_type, &result);
-		tell("adsp: battmgr: asked the DSP for adapter type %u (was %u): %s, result %u\n", battmgr_usb_type, type,
-		    ok ? "accepted" : "REFUSED", result);
-		if (!ok) {
-			control.spoof_dead = true;
-		}
-	}
-	if (battmgr_sdp_icl != 0 && (type == 1 || (battmgr_usb_type != 0 && type == battmgr_usb_type)) &&
-	    icl != 0 && icl < battmgr_sdp_icl && !control.icl_dead && control.icl_tries < 3) {
-		control.icl_tries++;
-		ok = battmgr_set(BATTMGR_USB_SET, USB_INPUT_CURR_LIMIT, battmgr_sdp_icl, &result);
-		tell("adsp: battmgr: asked the DSP for input current limit %u uA (was %u, type %u): %s, result %u\n", battmgr_sdp_icl, icl,
-		    type, ok ? "accepted" : "REFUSED", result);
-		if (!ok && control.icl_tries >= 3) {
-			control.icl_dead = true;
-		}
-	}
-	if (battmgr_fcc != 0 && fcc != 0 && fcc < battmgr_fcc && !control.fcc_dead && control.fcc_tries < 3) {
-		control.fcc_tries++;
-		ok = battmgr_set(BATTMGR_BATTERY_SET, BATT_CONSTANT_CURRENT, battmgr_fcc, &result);
-		tell("adsp: battmgr: asked the DSP for charge current limit %u uA (was %u): %s, result %u\n", battmgr_fcc, fcc,
-		    ok ? "accepted" : "REFUSED", result);
-		if (!ok) {
-			control.fcc_dead = true;
-		}
-	}
-	if (!control.extra_done) {
-		control.extra_done = true;
-		if (battmgr_toggle_suspend) {
-			ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_INPUT_SUSPEND, 1, &result);
-			tell("adsp: battmgr: XM input suspend = 1: %s, result %u\n", ok ? "accepted" : "REFUSED", result);
-			sleep_ms(100);
-			ok = battmgr_set(BATTMGR_XM_SET, XM_PROP_INPUT_SUSPEND, 0, &result);
-			tell("adsp: battmgr: XM input suspend = 0: %s, result %u\n", ok ? "accepted" : "REFUSED", result);
-		}
-		if (battmgr_usb_prop != 0xffffffffu) {
-			ok = battmgr_set(BATTMGR_USB_SET, battmgr_usb_prop, battmgr_usb_val, &result);
-			tell("adsp: battmgr: asked the DSP to set USB property %u = %u: %s, result %u\n", battmgr_usb_prop,
-			    battmgr_usb_val, ok ? "accepted" : "REFUSED", result);
-		}
-		if (battmgr_bat_prop != 0xffffffffu) {
-			ok = battmgr_set(BATTMGR_BATTERY_SET, battmgr_bat_prop, battmgr_bat_val, &result);
-			tell("adsp: battmgr: asked the DSP to set battery property %u = %u: %s, result %u\n", battmgr_bat_prop,
-			    battmgr_bat_val, ok ? "accepted" : "REFUSED", result);
-		}
-		if (battmgr_xm_prop != 0xffffffffu) {
-			ok = battmgr_set(BATTMGR_XM_SET, battmgr_xm_prop, battmgr_xm_val, &result);
-			tell("adsp: battmgr: asked the DSP to set XM property %u = %u: %s, result %u\n", battmgr_xm_prop,
-			    battmgr_xm_val, ok ? "accepted" : "REFUSED", result);
-		}
-	}
+	return battmgr_request(opcode, property, 0, value, NULL);
 }
 
 static void
@@ -764,15 +720,6 @@ battmgr_dump(uint32_t mode)
 		bool ok = battmgr_get(BATTMGR_USB_GET, p, &v);
 
 		tell("adsp: battmgr: USB property %u: %s %u (%d)\n", p, ok ? "" : "NO ANSWER", v, (int)v);
-	}
-	if (mode == 3) {
-		for (uint32_t p = 0; p < 90; p++) {
-			bool ok = battmgr_get(BATTMGR_XM_GET, p, &v);
-
-			if (ok) {
-				tell("adsp: battmgr: XM property %u: %u (%d)\n", p, v, (int)v);
-			}
-		}
 	}
 }
 
@@ -796,10 +743,17 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			battmgr_dump(mode);
 		}
 	}
+	{
+		/* as the stock driver does whenever the DSP is up: the system runs (not the firmware's charging screen) */
+		uint32_t result = ~0u;
+		bool ok = battmgr_request_of(0, MS_VALUE_SET, MS_OS_MODE, 0, NULL, &result);
+
+		tell("adsp: battmgr: the DSP is told that the system runs: %s (%u)\n", ok ? "yes" : "NO ANSWER OR REFUSED", result);
+	}
 	for (unsigned round = 0; battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
 		struct zeta_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
-		uint32_t adap_type = 0, type6 = 0, usb_volt = 0, usb_curr = 0, usb_icl = 0, usb_real = 0, fcc = 0;
+		uint32_t adap_type = 0, type6 = 0, usb_volt = 0, usb_curr = 0, usb_icl = 0, usb_real = 0;
 		uint32_t charge = 0;
 		static uint32_t full, design, cycles;
 		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
@@ -818,16 +772,15 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_REAL_TYPE, &usb_real);
-				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CONSTANT_CURRENT, &fcc);
-				battmgr_control(usb, adap_type, usb_icl, fcc);
-			} else {
-				battmgr_control(0, 0, 0, 0);
 			}
 			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
 			if (round % 30 == 0 || full == 0) {
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CYCLE_COUNT, &cycles);
+			}
+			if (round % 3 == 0) {
+				battmgr_packs(round % 30 == 0);
 			}
 			b.percent_hundredths = (int32_t)capacity;
 			b.voltage_uv = (int32_t)volt;
@@ -847,18 +800,31 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (round < 3 || round % 6 == 0 || !good) {
 			tell("adsp: battmgr: %s capacity %u, status %u, present %u, %d uV, %d uA, temp %d, charge %u, USB online %u "
-			    "(type %u/%u real %#x, %u uV, %u uA, ICL %u, FCC %u)\n", good ? "the DSP says:" : "NO ANSWER to all of",
+			    "(type %u/%u real %#x, %u uV, %u uA, ICL %u)\n", good ? "the DSP says:" : "NO ANSWER to all of",
 			    capacity, status, present, (int)volt, (int)curr, (int)temp, charge, usb, adap_type, type6, usb_real, usb_volt,
-			    usb_curr, usb_icl, fcc);
+			    usb_curr, usb_icl);
 			if (round % 30 == 0 && good) {
 				tell("adsp: battmgr: full charge %u uAh, as designed %u uAh, %u cycles\n", full, design, cycles);
 			}
 		}
 		{
-			uint32_t next_plug = battmgr_plug_ms;
+			uint32_t next_plug = battmgr_plug_ms, notices = battmgr.notices;
 
 			for (unsigned ms = 0; ms < battmgr_period_ms && battmgr.wanted && glink.up; ms += 50) {
 				sleep_ms(50);
+				if (battmgr_asked.wanted) {
+					uint32_t value = 0, result = ~0u;
+					const bool ok = battmgr_request_of(battmgr_asked.words[0], battmgr_asked.opcode, battmgr_asked.words[1],
+					    battmgr_asked.words[2], &value, &result);
+
+					tell("adsp: battmgr: opcode %#x, %u, property %u, value %u: %s %#x (%d), result %u\n", battmgr_asked.opcode,
+					    battmgr_asked.words[0], battmgr_asked.words[1], battmgr_asked.words[2], ok ? "answered" : "REFUSED OR NO ANSWER",
+					    value, (int)value, result);
+					battmgr_asked.wanted = false;
+				}
+				if (ms >= 1000 && os_atomic_load(&battmgr.notices, relaxed) != notices) {
+					break;
+				}
 				if (battmgr_plug_ms != 0 && ms + 50 >= next_plug) {
 					uint32_t online = 0, st = 0;
 					bool o = battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &online);
@@ -889,17 +855,6 @@ battmgr_start(void)
 	}
 	PE_parse_boot_argn("battmgr_ms", &battmgr_period_ms, sizeof(battmgr_period_ms));
 	PE_parse_boot_argn("battmgr_plug", &battmgr_plug_ms, sizeof(battmgr_plug_ms));
-	PE_parse_boot_argn("batt_sdp_icl", &battmgr_sdp_icl, sizeof(battmgr_sdp_icl));
-	PE_parse_boot_argn("batt_usb_type", &battmgr_usb_type, sizeof(battmgr_usb_type));
-	PE_parse_boot_argn("batt_fcc", &battmgr_fcc, sizeof(battmgr_fcc));
-	PE_parse_boot_argn("batt_usb_prop", &battmgr_usb_prop, sizeof(battmgr_usb_prop));
-	PE_parse_boot_argn("batt_usb_val", &battmgr_usb_val, sizeof(battmgr_usb_val));
-	PE_parse_boot_argn("batt_bat_prop", &battmgr_bat_prop, sizeof(battmgr_bat_prop));
-	PE_parse_boot_argn("batt_bat_val", &battmgr_bat_val, sizeof(battmgr_bat_val));
-	PE_parse_boot_argn("batt_xm_prop", &battmgr_xm_prop, sizeof(battmgr_xm_prop));
-	PE_parse_boot_argn("batt_xm_val", &battmgr_xm_val, sizeof(battmgr_xm_val));
-	PE_parse_boot_argn("batt_toggle_suspend", &battmgr_toggle_suspend, sizeof(battmgr_toggle_suspend));
-	PE_parse_boot_argn("batt_sdp_ma", &battmgr_sdp_ma, sizeof(battmgr_sdp_ma));
 	if (battmgr_period_ms < 200) {
 		battmgr_period_ms = 200;
 	}
@@ -910,13 +865,14 @@ battmgr_start(void)
 	if (kernel_thread_start(battmgr_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
+	port_start();
 }
 
 static void
 battmgr_stop(void)
 {
 	battmgr.wanted = false;
-	for (unsigned ms = 0; ms < 2000 && battmgr.runs; ms++) {
+	for (unsigned ms = 0; ms < 2000 && (battmgr.runs || ucsi.runs); ms++) {
 		sleep_ms(1);
 	}
 }

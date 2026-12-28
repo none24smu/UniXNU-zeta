@@ -180,7 +180,7 @@ SYSCTL_INT(_kern_zeta_battery, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKE
 SYSCTL_INT(_kern_zeta_battery, OID_AUTO, battery_voltage_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_voltage_mv, 0, "battery voltage in millivolts, or -1 if unknown");
 SYSCTL_INT(_kern_zeta_battery, OID_AUTO, battery_current_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &battery_current_ma, 0, "battery current in milliamps as the DSP reports it (negative while charging)");
+    &battery_current_ma, 0, "battery current in milliamps as the DSP reports it (positive while charging)");
 SYSCTL_INT(_kern_zeta_battery, OID_AUTO, battery_temperature_c, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_temperature_c, 0, "battery temperature in Celsius, or -273 if unknown");
 SYSCTL_INT(_kern_zeta_battery, OID_AUTO, battery_present, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -230,11 +230,53 @@ zeta_battery_init(void)
 	}
 }
 
+static struct zeta_battery_pack zeta_battery_packs[ZETA_BATTERY_PACKS];
+static bool zeta_battery_packs_known[ZETA_BATTERY_PACKS];
+extern void ZetaBatteryPackReport(unsigned index, const void *pack, unsigned size);
+
+bool
+zeta_battery_pack_last(unsigned index, struct zeta_battery_pack *pack)
+{
+	if (index >= ZETA_BATTERY_PACKS || !__atomic_load_n(&zeta_battery_packs_known[index], __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	*pack = zeta_battery_packs[index];
+	return true;
+}
+
+/* From the battery manager's thread, before the report of the whole battery. */
+void
+zeta_battery_pack_report(unsigned index, const struct zeta_battery_pack *pack)
+{
+	if (index >= ZETA_BATTERY_PACKS) {
+		return;
+	}
+	zeta_battery_packs[index] = *pack;
+	__atomic_store_n(&zeta_battery_packs_known[index], true, __ATOMIC_RELEASE);
+	ZetaBatteryPackReport(index, pack, sizeof(*pack));
+}
+
 static bool zeta_battery_started;
+
+static struct zeta_battery_state zeta_battery_latest;
+static bool zeta_battery_known;
+
+/* For the SMC keys (ZetaSmc.cpp). False before the first report. */
+bool
+zeta_battery_last(struct zeta_battery_state *b)
+{
+	if (!__atomic_load_n(&zeta_battery_known, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	*b = zeta_battery_latest;
+	return true;
+}
 
 void
 zeta_battery_report(const struct zeta_battery_state *b)
 {
+	zeta_battery_latest = *b;
+	__atomic_store_n(&zeta_battery_known, true, __ATOMIC_RELEASE);
 	if (!zeta_battery_started) {
 		zeta_battery_started = true;
 		zeta_battery_init();

@@ -1,0 +1,165 @@
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -2054,6 +2054,7 @@
+ #define FILT_WLATTACH 0
+ #define FILT_WLTOUCH  1
+ #define FILT_WLDROP   2
++#define EOWNERHINTED  (-2)      /* a NOTE_WL_OWNER_HINT was dealt with: nothing more to do, no error */
+ 
+ __result_use_check
+ static int
+@@ -2071,6 +2072,12 @@
+ 	uint64_t mask = kev->ext[EV_EXTIDX_WL_MASK];
+ 	uint64_t udata = 0;
+ 	struct turnstile *ts = TURNSTILE_NULL;
++	const bool hint = kev->fflags & NOTE_WL_OWNER_HINT;
++
++	if (hint && op == FILT_WLTOUCH) {
++		/* the thread named already waits or was woken: that must stay as it is */
++		return EOWNERHINTED;
++	}
+ 
+ 	filt_wllock(kqwl);
+ 
+@@ -2189,6 +2196,10 @@
+ 	 * Commit ownership and QoS changes if any, possibly wake up waiters
+ 	 */
+ 
++	if (hint && (cur_owner || kqr_thread(kqr) || new_owner == THREAD_NULL)) {
++		goto out;
++	}
++
+ 	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake) {
+ 		goto out;
+ 	}
+@@ -2200,7 +2211,21 @@
+ 		new_owner = THREAD_NULL;
+ 	}
+ 
+-	if (cur_owner != new_owner) {
++	if ((kev->fflags & (NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER)) == NOTE_WL_THREAD_REQUEST &&
++	    (kqwl->kqwl_state & KQ_OWNER_HINTED)) {
++		new_owner = THREAD_NULL;
++	}
++
++	if (cur_owner == new_owner) {
++		if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_OWNER_HINT)) == NOTE_WL_DISCOVER_OWNER) {
++			kqwl->kqwl_state &= ~KQ_OWNER_HINTED;
++		}
++	} else {
++		if (new_owner && hint) {
++			kqwl->kqwl_state |= KQ_OWNER_HINTED;
++		} else {
++			kqwl->kqwl_state &= ~KQ_OWNER_HINTED;
++		}
+ 		kqwl->kqwl_owner = new_owner;
+ 		if (new_owner == extra_thread_ref) {
+ 			/* we just transfered this ref to kqwl_owner */
+@@ -2317,6 +2342,9 @@
+ 	if (extra_thread_ref) {
+ 		thread_deallocate_safe(extra_thread_ref);
+ 	}
++	if (hint && error == 0) {
++		return EOWNERHINTED;
++	}
+ 	return error;
+ }
+ 
+@@ -2429,6 +2457,10 @@
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+ 	case NOTE_WL_THREAD_REQUEST:
++		if (kn->kn_sfflags & NOTE_WL_OWNER_HINT) {
++			error = EINVAL;
++			goto out;
++		}
+ 		if (kn->kn_id != kqwl->kqwl_dynamicid) {
+ 			error = EINVAL;
+ 			goto out;
+@@ -2461,6 +2493,11 @@
+ 			error = EINVAL;
+ 			goto out;
+ 		}
++		if ((kn->kn_sfflags & NOTE_WL_OWNER_HINT) &&
++		    ((kn->kn_sfflags & NOTE_WL_DISCOVER_OWNER) == 0 || kn->kn_qos)) {
++			error = EINVAL;
++			goto out;
++		}
+ 		break;
+ 
+ 	case NOTE_WL_SYNC_IPC:
+@@ -2468,7 +2505,7 @@
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
++		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER | NOTE_WL_OWNER_HINT)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2490,8 +2527,8 @@
+ 	}
+ out:
+ 	if (error) {
+-		/* If userland wants ESTALE to be hidden, fail the attach anyway */
+-		if (error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE)) {
++		/* If userland wants ESTALE to be hidden, fail the attach anyway. A hint leaves no knote either */
++		if (error == EOWNERHINTED || (error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE))) {
+ 			error = 0;
+ 		}
+ 		knote_set_error(kn, error);
+@@ -2653,7 +2690,7 @@
+ 	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
+ 
+-	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
++	if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_OWNER_HINT)) && (kev->flags & EV_DELETE)) {
+ 		return EINVAL;
+ 	}
+ 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
+@@ -2733,8 +2770,8 @@
+ 
+ out:
+ 	if (error) {
+-		if (error == ESTALE && (kev->fflags & NOTE_WL_IGNORE_ESTALE)) {
+-			/* If userland wants ESTALE to be hidden, do not activate */
++		if (error == EOWNERHINTED || (error == ESTALE && (kev->fflags & NOTE_WL_IGNORE_ESTALE))) {
++			/* If userland wants ESTALE to be hidden, or only gave a hint, do not activate */
+ 			return result;
+ 		}
+ 		kev->flags |= EV_ERROR;
+@@ -5645,6 +5682,7 @@
+ 			 * owners and everything would basically go downhill from here.
+ 			 */
+ 			kqu.kqwl->kqwl_owner = THREAD_NULL;
++			kqu.kqwl->kqwl_state &= ~KQ_OWNER_HINTED;
+ 			if (kqworkloop_override(kqu.kqwl)) {
+ 				thread_drop_kevent_override(thread);
+ 			}
+--- a/bsd/sys/eventvar.h
++++ b/bsd/sys/eventvar.h
+@@ -144,6 +144,7 @@
+ 	KQ_DYNAMIC        = 0x0800, /* kqueue is dynamically managed */
+ 	KQ_R2K_ARMED      = 0x1000, /* ast notification armed */
+ 	KQ_HAS_TURNSTILE  = 0x2000, /* this kqueue has a turnstile */
++	KQ_OWNER_HINTED   = 0x4000, /* the workloop's owner came from NOTE_WL_OWNER_HINT (kqlock) */
+ });
+ 
+ /*
+--- a/bsd/sys/event_private.h
++++ b/bsd/sys/event_private.h
+@@ -269,7 +269,13 @@
+ #define NOTE_WL_END_OWNERSHIP    0x00000020
+ #define NOTE_WL_DISCOVER_OWNER   0x00000080
+ #define NOTE_WL_IGNORE_ESTALE    0x00000100
+-#define NOTE_WL_UPDATES_MASK     0x000001f0 /* Mask of all the [in] updates above */
++/*
++ * The libdispatch of iOS 27 (xnu-13432) adds this one to a NOTE_WL_SYNC_WAKE that carries the state of another queue: a guess at who
++ * owns the workloop. It is used only while no owner is known, is forgotten when a thread is asked for without naming an owner, never
++ * wakes the thread it names, and leaves no knote behind.
++ */
++#define NOTE_WL_OWNER_HINT       0x00000200
++#define NOTE_WL_UPDATES_MASK     0x000003f0 /* Mask of all the [in] updates above */
+ 
+ #define NOTE_WL_UPDATE_OWNER     0 /* ... compatibility define ... */
+ 

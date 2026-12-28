@@ -1,0 +1,17 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 0931f0e..8c7bb4f 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4050,6 +4050,12 @@ is_io_registry_entry_get_property_bin_buf(
+ 
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
++	/* Surface Duo 2: "e-apfs" promises the storage of an iPhone, which launchd asks about before it starts spaceattributiond, and also data
++	 * keys from the secure processor for the data volume, which are not there yet. So only launchd is told. */
++	if (!strcmp(property_name, "e-apfs") && proc_selfpid() != 1) {
++		return kIOReturnNotFound;
++	}
++
+ #if CONFIG_MACF
+ 	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
+ 		return kIOReturnNotPermitted;

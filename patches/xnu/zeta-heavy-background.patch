@@ -1,0 +1,117 @@
+--- a/bsd/kern/sys_sched.c
++++ b/bsd/kern/sys_sched.c
+@@ -267,9 +267,12 @@
+ 
+ /* Zeta: the cores of a pset that are faster than its others, and how long a thread runs on another before it moves there. */
+ extern uint32_t sched_edge_fastest_cpus;
+-SYSCTL_UINT(_kern, OID_AUTO, sched_edge_fastest_cpus, CTLFLAG_RW | CTLFLAG_LOCKED, &sched_edge_fastest_cpus, 0, "Cores that interactive threads take before the others of their pset");
++SYSCTL_UINT(_kern, OID_AUTO, sched_edge_fastest_cpus, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sched_edge_fastest_cpus, 0, "Cores that interactive threads take before the others of their pset");
+ extern uint32_t sched_edge_fastest_after_us;
+-SYSCTL_UINT(_kern, OID_AUTO, sched_edge_fastest_after_us, CTLFLAG_RW | CTLFLAG_LOCKED, &sched_edge_fastest_after_us, 0, "Microseconds on a slower core before a running thread moves to an idle fastest one");
++SYSCTL_UINT(_kern, OID_AUTO, sched_edge_fastest_after_us, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sched_edge_fastest_after_us, 0, "Microseconds on a slower core before a running thread moves to an idle fastest one");
++
++extern uint32_t sched_edge_heavy_after_ms;
++SYSCTL_UINT(_kern, OID_AUTO, sched_edge_heavy_after_ms, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sched_edge_heavy_after_ms, 0, "Milliseconds of a full slow core before utility and background work prefers the fast ones");
+ 
+ #if CONFIG_SCHED_EDGE
+ 
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1430,6 +1430,50 @@
+ 	}
+ 	return sched_boot_pset->pset_id;
+ }
++
++/*
++ * Zeta: utility and background work that fills a slow core for this long prefers the fast ones until it calms down. Apple's
++ * performance controller moves groups in this way, and iOS counts on it, with slow cores several times faster than a
++ * Cortex-A55: chronod ends a widget extension that has not drawn all its placeholders after 60 s and starts it again, so the
++ * Stocks widget kept one Cortex-A55 busy for good. 0 turns it off.
++ */
++uint32_t sched_edge_heavy_after_ms = 3000;
++
++static void
++sched_edge_heavy_update(sched_clutch_bucket_group_t clutch_bucket_group, uint64_t delta)
++{
++	const sched_bucket_t bucket = clutch_bucket_group->scbg_bucket;
++	if (bucket != TH_BUCKET_SHARE_UT && bucket != TH_BUCKET_SHARE_BG) {
++		return;
++	}
++	static uint64_t window;
++	if (window == 0) {
++		nanoseconds_to_absolutetime(500 * NSEC_PER_MSEC, &window);
++	}
++	const uint64_t used = os_atomic_add(&clutch_bucket_group->scbg_window_used, delta, relaxed);
++	const uint64_t now = mach_absolute_time();
++	uint64_t start = os_atomic_load(&clutch_bucket_group->scbg_window_start, relaxed);
++	if (now < start || now - start < window) {
++		return;
++	}
++	/* One core closes the window; what others add meanwhile counts for the next one. */
++	if (!os_atomic_cmpxchg(&clutch_bucket_group->scbg_window_start, start, now, relaxed)) {
++		return;
++	}
++	os_atomic_sub(&clutch_bucket_group->scbg_window_used, used, relaxed);
++	const uint64_t length = now - start;
++	if (start != 0 && used >= length / 10 * 8) {
++		const uint64_t full = os_atomic_add(&clutch_bucket_group->scbg_full_for, length, relaxed);
++		uint64_t after;
++		clock_interval_to_absolutetime_interval(sched_edge_heavy_after_ms, NSEC_PER_MSEC, &after);
++		if (after != 0 && full >= after) {
++			os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_default_preferred_pset(TH_BUCKET_SHARE_FG), relaxed);
++		}
++	} else if (used < length / 10 * 3 && os_atomic_load(&clutch_bucket_group->scbg_full_for, relaxed) != 0) {
++		os_atomic_store(&clutch_bucket_group->scbg_full_for, 0, relaxed);
++		os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_default_preferred_pset(bucket), relaxed);
++	}
++}
+ #endif /* CONFIG_SCHED_EDGE */
+ 
+ /*
+@@ -1454,6 +1498,9 @@
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
++	os_atomic_store(&clutch_bucket_group->scbg_window_start, 0, relaxed);
++	os_atomic_store(&clutch_bucket_group->scbg_window_used, 0, relaxed);
++	os_atomic_store(&clutch_bucket_group->scbg_full_for, 0, relaxed);
+ #if CONFIG_SCHED_EDGE
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_default_preferred_pset(bucket), relaxed);
+ #else /* CONFIG_SCHED_EDGE */
+@@ -2016,6 +2063,9 @@
+ 		/* Since Above UI bucket has maximum interactivity score always, nothing to do here */
+ 		return;
+ 	}
++#if CONFIG_SCHED_EDGE
++	sched_edge_heavy_update(clutch_bucket_group, delta);
++#endif /* CONFIG_SCHED_EDGE */
+ 	delta = MIN(delta, sched_clutch_bucket_group_adjust_threshold);
+ 	os_atomic_add(&(clutch_bucket_group->scbg_cpu_data.cpu_data.scbcd_cpu_used), (clutch_cpu_data_t)delta, relaxed);
+ }
+@@ -5562,6 +5612,13 @@
+ 
+ 	processor_set_t preferred_pset = pset_array[sched_edge_thread_preferred_pset(thread)];
+ 
++	/* Zeta: long utility or background work on a slow core, whose group now prefers the fast ones, and one of them is idle. */
++	if ((thread->th_sched_bucket == TH_BUCKET_SHARE_UT || thread->th_sched_bucket == TH_BUCKET_SHARE_BG) &&
++	    processor->processor_set->pset_type == PSET_AMP_E && preferred_pset->pset_type == PSET_AMP_P &&
++	    (preferred_pset->cpu_state_map[PROCESSOR_IDLE] & preferred_pset->recommended_bitmask) != 0) {
++		return true;
++	}
++
+ 	if (SCHED_CLUTCH_THREAD_PSET_BOUND(thread) &&
+ 	    preferred_pset->pset_id != processor->processor_set->pset_id &&
+ 	    pset_type_is_recommended(preferred_pset)) {
+--- a/osfmk/kern/sched_clutch.h
++++ b/osfmk/kern/sched_clutch.h
+@@ -323,6 +323,10 @@
+ 	sched_clutch_counter_time_t     scbg_interactivity_data;
+ 	/* (A) CPU usage information for the clutch bucket group */
+ 	sched_clutch_bucket_cpu_data_t  scbg_cpu_data;
++	/* Zeta: (A) the current window's start and CPU time, and for how long its windows have been full (sched_edge_heavy_update()) */
++	uint64_t _Atomic                scbg_window_start;
++	uint64_t _Atomic                scbg_window_used;
++	uint64_t _Atomic                scbg_full_for;
+ 	/* Storage for all clutch buckets for a thread group at scbg_bucket */
+ 	struct sched_clutch_bucket      *scbg_clutch_buckets;
+ };

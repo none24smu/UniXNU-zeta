@@ -1,0 +1,313 @@
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -88,6 +88,8 @@
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+ #include <sys/sysproto.h>
++#include <sys/codesign.h>
++#include <sys/imgact.h>
+ 
+ #include <mach/exception_types.h>
+ #include <mach/vm_types.h>
+@@ -1546,6 +1548,268 @@
+ }
+ 
+ /*
++ * Calls of iOS 27's sandbox library that the macOS 26.5 Sandbox extension does not know and answers with ENOTSUP.
++ *
++ * 0x0f  the container service tells the kernel of a user where the container of each signing identity is
++ *       (sandbox_set_user_state_item); 0x0d is the older form of it, for one identity.
++ * 0x04  a program asks for its own container. The extension only knows those of sandboxed programs; without an answer every
++ *       plug-in stops with "plugin has invalid sandbox or container". Answered from what 0x0f said.
++ * 0x108 is a protected folder still labelled as it was made? rootless_mkdir_datavault asks before it returns.
++ *
++ * The list only grows (a newer entry goes in front of the one it replaces), so reading it takes no lock.
++ */
++extern const char *cs_identity_get(proc_t);
++void sandbox_container_started(vnode_t vp, long long offset, void *macextensions);
++
++struct sandbox_container {
++	struct sandbox_container *next;
++	uint64_t persona;
++	char id[128];
++	char path[256];
++};
++static struct sandbox_container *_Atomic sandbox_containers;
++static _Atomic uint32_t sandbox_container_count;
++static _Atomic uint32_t sandbox_refused[128];
++
++static const char *
++sandbox_container_find(const char *id)
++{
++	for (struct sandbox_container *c = sandbox_containers; c != NULL; c = c->next) {
++		if (strcmp(c->id, id) == 0) {
++			return c->path;
++		}
++	}
++	return NULL;
++}
++
++static int
++sandbox_container_keep(const char *id, const char *path, uint32_t persona)
++{
++	const char *old = sandbox_container_find(id);
++	struct sandbox_container *c;
++
++	if (strnstr(path, "/Shared/", 256) != NULL) {
++		return 0;               /* a group's: call 0x04 asks for a program's own */
++	}
++	if (old != NULL ? strcmp(old, path) == 0 : *path == 0) {
++		return 0;
++	}
++	if (sandbox_container_count >= 8192) {
++		return ENOSPC;
++	}
++	if ((c = kalloc_data(sizeof(*c), Z_WAITOK | Z_ZERO)) == NULL) {
++		return ENOMEM;
++	}
++	if (strlcpy(c->id, id, sizeof(c->id)) >= sizeof(c->id) || strlcpy(c->path, path, sizeof(c->path)) >= sizeof(c->path)) {
++		kfree_data(c, sizeof(*c));
++		return ENAMETOOLONG;
++	}
++	c->persona = persona;
++	c->next = sandbox_containers;
++	while (!__c11_atomic_compare_exchange_strong(&sandbox_containers, &c->next, c, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++	}
++	if (sandbox_container_count++ % 100 < 2) {
++		printf("sandbox: container %u, of %s, is %s\n", sandbox_container_count, id, path);
++	}
++	return 0;
++}
++
++/*
++ * What launchd starts a program with: the Sandbox extension's part of posix_spawn's attributes (sandbox_spawnattrs_t) names the
++ * program's container (at 0x50, its length at 0xc), as the container service made it. Apple's extension keeps it with the
++ * program and answers call 0x04 with it; here it is kept by the signing identity.
++ */
++void
++sandbox_container_started(vnode_t vp, long long offset, void *macextensions)
++{
++	size_t length = 0;
++	const char *with = exec_spawnattr_getmacpolicyinfo(macextensions, "Sandbox", &length), *id;
++	struct cs_blob *signature;
++
++	if (with != NULL && length >= 0x450 && with[0x50] == '/' && with[0x44f] == 0 && (signature = csvnode_get_blob(vp, offset)) != NULL &&
++	    (id = csblob_get_identity(signature)) != NULL) {
++		(void)sandbox_container_keep(id, with + 0x50, 0);
++	}
++}
++
++static bool
++sandbox_container_service(proc_t p)
++{
++	const char *who = cs_identity_get(p);
++
++	return csproc_get_platform_binary(p) && who != NULL && strncmp(who, "com.apple.containermanagerd", 27) == 0;
++}
++
++static int
++sandbox_container_add(proc_t p, user_addr_t arg)
++{
++	uint64_t in[4];         /* identity, path, kind (0 a program, 1 a group), persona */
++	char id[128], path[256];
++	size_t length;
++	int error = copyin(arg, in, sizeof(in));
++
++	if (error) {
++		return error;
++	}
++	if (!sandbox_container_service(p)) {
++		return EPERM;
++	}
++	if (in[2] != 0) {
++		return 0;       /* a group's container: nothing asks for it here */
++	}
++	if ((error = copyinstr(in[0], id, sizeof(id), &length)) != 0 || (error = copyinstr(in[1], path, sizeof(path), &length)) != 0) {
++		return error;
++	}
++	return sandbox_container_keep(id, path, (uint32_t)in[3]);
++}
++
++/*
++ * A user's state: a row of items, each a kind (1 a number, 2 a string, 3 bytes; 0 the end), a key, the number or the length, and
++ * the string or bytes, filled up to eight. Keys: 0 the user, 0x12 the persona; 7 an identity and 8 its container; 9 an identity
++ * whose container is gone. The others (preferences, homes, groups) say what the user's profile may open: macOS's extension
++ * takes that from the profile itself.
++ */
++static int
++sandbox_user_state_set(proc_t p, user_addr_t arg)
++{
++	uint64_t in[2];         /* items, length */
++	uint32_t persona = ~0u, at = 0, size;
++	const char *id = NULL;
++	uint8_t *items;
++	int error = copyin(arg, in, sizeof(in));
++
++	if (error) {
++		return error;
++	}
++	if (!sandbox_container_service(p)) {
++		return EPERM;
++	}
++	if (in[1] < 8 || in[1] > 1024 * 1024) {
++		return EINVAL;
++	}
++	size = (uint32_t)in[1];
++	if ((items = kalloc_data(size, Z_WAITOK | Z_ZERO)) == NULL) {
++		return ENOMEM;
++	}
++	error = copyin(in[0], items, size);
++	while (error == 0 && at + 8 <= size) {
++		const uint16_t kind = *(uint16_t *)(void *)(items + at), key = *(uint16_t *)(void *)(items + at + 2);
++		const uint32_t value = *(uint32_t *)(void *)(items + at + 4);
++		const char *text = (const char *)items + at + 8;
++
++		if (kind == 0) {
++			break;
++		}
++		at += 8;
++		if (kind != 1) {
++			if (kind > 3 || value > size - at || (kind == 2 && (value == 0 || text[value - 1] != 0))) {
++				error = EINVAL;
++				break;
++			}
++			at += (value + 7) & ~7u;
++		}
++		if (key == 0x12 && kind == 1) {
++			persona = value;
++		} else if (key == 7 && kind == 2) {
++			id = text;
++		} else if (key == 8 && kind == 2 && id != NULL) {
++			error = sandbox_container_keep(id, text, persona);
++			id = NULL;
++		} else if (key == 9 && kind == 2) {
++			error = sandbox_container_keep(text, "", persona);
++		}
++	}
++	kfree_data(items, size);
++	return error;
++}
++
++static int
++sandbox_container_get(user_addr_t arg)
++{
++	uint64_t in[5];         /* pid, its version (with an audit token), buffer, length, audit token or not */
++	const char *id, *path = NULL;
++	size_t length;
++	int error = copyin(arg, in, sizeof(in));
++	proc_t target;
++
++	if (error) {
++		return error;
++	}
++	if ((target = proc_find((int)in[0])) == NULL) {
++		return ESRCH;
++	}
++	if ((id = cs_identity_get(target)) != NULL) {
++		path = sandbox_container_find(id);
++	}
++	proc_rele(target);
++	return path == NULL || *path == 0 ? ENOTSUP : copyoutstr(path, in[2], (size_t)in[3], &length);
++}
++
++static int
++sandbox_storage_class_check(user_addr_t arg)
++{
++	uint64_t in[2];         /* folder, name of the class */
++	char want[128], have[128] = {0};
++	size_t length = 0;
++	vnode_t vp;
++	int error = copyin(arg, in, sizeof(in));
++
++	if (error || (error = copyinstr(in[1], want, sizeof(want), &length)) != 0 ||
++	    (error = vnode_getfromfd(vfs_context_current(), (int)in[0], &vp)) != 0) {
++		return error;
++	}
++	error = mac_vnop_getxattr(vp, "com.apple.rootless", have, sizeof(have) - 1, &length);
++	vnode_put(vp);
++	return error ? error : strcmp(want, have) == 0 ? 0 : EPERM;
++}
++
++static int
++sandbox_unknown_call(proc_t p, int call, user_addr_t arg)
++{
++	int error = ENOTSUP;
++
++	switch (call) {
++	case 0x04:
++		error = sandbox_container_get(arg);
++		break;
++	case 0x0d:
++		error = sandbox_container_add(p, arg);
++		break;
++	case 0x0f:
++		error = sandbox_user_state_set(p, arg);
++		break;
++	case 0x108:
++		error = sandbox_storage_class_check(arg);
++		break;
++	default:
++		break;
++	}
++	if (error) {
++		const char *who = cs_identity_get(p);
++		uint32_t mark = 5381u * 33 + (uint32_t)call;
++
++		who = who ? who : "?";
++		for (const char *c = who; *c; c++) {
++			mark = mark * 33 + (uint8_t)*c;
++		}
++		mark = mark ? mark : 1;
++		for (uint32_t i = 0; i < 128; i++) {    /* each program's call told once */
++			uint32_t seen = sandbox_refused[i];
++
++			if (seen == mark) {
++				break;
++			}
++			if (seen == 0) {
++				sandbox_refused[i] = mark;
++				printf("sandbox: call %#x of %s -> %d\n", call, who, error);
++				break;
++			}
++		}
++	}
++	return error;
++}
++
++/*
+  * __mac_syscall: Perform a MAC policy system call
+  *
+  * Parameters:    p                       Process calling this routine
+@@ -1593,6 +1857,9 @@
+ 		    mpc->mpc_ops->mpo_policy_syscall != NULL) {
+ 			error = mpc->mpc_ops->mpo_policy_syscall(p,
+ 			    uap->call, uap->arg);
++			if (error == ENOTSUP && strcmp(target, "Sandbox") == 0) {
++				error = sandbox_unknown_call(p, uap->call, uap->arg);
++			}
+ 			goto done;
+ 		}
+ 	}
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -863,6 +863,9 @@
+ 	VFS_KERNEL_DEBUG_END1(27, vp);
+ }
+ 
++/* mac_base.c: the container that launchd starts a program with */
++extern void sandbox_container_started(vnode_t vp, long long offset, void *macextensions);
++
+ int
+ mac_cred_check_label_update_execve(vfs_context_t ctx, struct vnode *vp, off_t offset,
+     struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execlabel,
+@@ -871,6 +874,8 @@
+ 	kauth_cred_t cred;
+ 	int result = 0;
+ 
++	sandbox_container_started(vp, offset, macextensions);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_proc_enforce || !mac_vnode_enforce) {

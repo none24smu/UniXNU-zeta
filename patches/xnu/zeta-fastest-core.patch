@@ -1,0 +1,128 @@
+--- a/bsd/kern/sys_sched.c
++++ b/bsd/kern/sys_sched.c
+@@ -265,6 +265,12 @@
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     0, 0, sysctl_kern_sched_thread_bind_cluster_id, "I", "");
+ 
++/* Zeta: the cores of a pset that are faster than its others, and how long a thread runs on another before it moves there. */
++extern uint32_t sched_edge_fastest_cpus;
++SYSCTL_UINT(_kern, OID_AUTO, sched_edge_fastest_cpus, CTLFLAG_RW | CTLFLAG_LOCKED, &sched_edge_fastest_cpus, 0, "Cores that interactive threads take before the others of their pset");
++extern uint32_t sched_edge_fastest_after_us;
++SYSCTL_UINT(_kern, OID_AUTO, sched_edge_fastest_after_us, CTLFLAG_RW | CTLFLAG_LOCKED, &sched_edge_fastest_after_us, 0, "Microseconds on a slower core before a running thread moves to an idle fastest one");
++
+ #if CONFIG_SCHED_EDGE
+ 
+ extern int sched_edge_migrate_ipi_immediate;
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1381,6 +1381,39 @@
+ 
+ #if CONFIG_SCHED_EDGE
+ /*
++ * Zeta: cores of one pset need not be equal: of the four fast cores of the SM8350 one is a Cortex-X1, faster than
++ * the other three (Cortex-A78). An interactive thread takes such a core before an equally idle slower one
++ * (choose_processor()), and one that has run for a while on a slower core moves when the fastest becomes idle
++ * (sched_edge_balance(), sched_edge_thread_avoid_processor()). 0 treats all cores of a pset alike.
++ */
++uint32_t sched_edge_fastest_cpus = (uint32_t)BIT(7);
++uint32_t sched_edge_fastest_after_us = 200;
++
++static inline bool
++sched_edge_thread_wants_fastest(thread_t thread)
++{
++	return thread->sched_pri < BASEPRI_RTQUEUES && thread->bound_processor == PROCESSOR_NULL &&
++	       thread->th_sched_bucket <= TH_BUCKET_SHARE_FG;
++}
++
++int
++sched_edge_idle_fastest_cpu(processor_set_t pset, thread_t thread)
++{
++	if (!sched_edge_thread_wants_fastest(thread)) {
++		return -1;
++	}
++	return lsb_first(pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & sched_edge_fastest_cpus);
++}
++
++static inline bool
++sched_edge_ran_long_enough(processor_t processor)
++{
++	uint64_t after;
++	clock_interval_to_absolutetime_interval(sched_edge_fastest_after_us, NSEC_PER_USEC, &after);
++	return mach_absolute_time() - processor->last_dispatch >= after;
++}
++
++/*
+  * Zeta: the pset a new thread group prefers. Apple's performance controller names one for every group and
+  * QoS; without it every group would keep the boot pset, the slow cores. Utility and background work starts
+  * there and everything else on the fast cores, from where it spills when they are loaded.
+@@ -5520,6 +5553,13 @@
+ 		}
+ 	}
+ 
++	/* Zeta: the fastest core of this pset has become idle. */
++	if (!bit_test(sched_edge_fastest_cpus, processor->cpu_id) &&
++	    sched_edge_idle_fastest_cpu(processor->processor_set, thread) >= 0 &&
++	    sched_edge_ran_long_enough(processor)) {
++		return true;
++	}
++
+ 	processor_set_t preferred_pset = pset_array[sched_edge_thread_preferred_pset(thread)];
+ 
+ 	if (SCHED_CLUTCH_THREAD_PSET_BOUND(thread) &&
+@@ -5687,6 +5727,27 @@
+ sched_edge_balance(__unused processor_t idle_processor, processor_set_t idle_pset)
+ {
+ 	assert(idle_processor == current_processor());
++
++	/* Zeta: the fastest core is idle: take over the most important long-running interactive thread of a slower core of its pset. */
++	if (bit_test(sched_edge_fastest_cpus, idle_processor->cpu_id) && idle_processor->is_recommended) {
++		uint64_t slower_map = idle_pset->cpu_state_map[PROCESSOR_RUNNING] & ~(uint64_t)sched_edge_fastest_cpus & ~idle_pset->pending_AST_URGENT_cpu_mask;
++		processor_t slower = PROCESSOR_NULL;
++		for (int cpuid = lsb_first(slower_map); cpuid >= 0; cpuid = lsb_next(slower_map, cpuid)) {
++			processor_t candidate = processor_array[cpuid];
++			if (os_atomic_load(&idle_pset->cpu_running_buckets[cpuid], relaxed) <= TH_BUCKET_SHARE_FG &&
++			    candidate->current_pri < BASEPRI_RTQUEUES && !candidate->current_is_bound &&
++			    sched_edge_ran_long_enough(candidate) &&
++			    (slower == PROCESSOR_NULL || candidate->current_pri > slower->current_pri)) {
++				slower = candidate;
++			}
++		}
++		if (slower != PROCESSOR_NULL) {
++			sched_ipi_type_t slower_ipi = sched_ipi_action(slower, NULL, SCHED_IPI_EVENT_REBALANCE);
++			pset_unlock(idle_pset);
++			sched_ipi_perform(slower, slower_ipi);
++			return true;
++		}
++	}
+ 	pset_unlock(idle_pset);
+ 
+ 	/*
+--- a/osfmk/kern/sched_clutch.h
++++ b/osfmk/kern/sched_clutch.h
+@@ -422,6 +422,9 @@
+  * processor, as new threads come on-core.
+  */
+ extern void sched_edge_stir_the_pot_update_registry_state(thread_t thread, bool thread_is_new);
++
++/* Zeta: the idle fastest core of a pset for an interactive thread, or -1. The pset is locked. */
++extern int sched_edge_idle_fastest_cpu(processor_set_t pset, thread_t thread);
+ extern void sched_edge_stir_the_pot_clear_registry_entry(void);
+ 
+ extern void sched_edge_update_running_foreign_state(processor_t processor, thread_t thread);
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5111,6 +5111,14 @@
+ 
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
++#if CONFIG_SCHED_EDGE
++	/* Zeta: the fastest core of the pset, when idle, before the thread's last one (sched_clutch.c). */
++	int fastest_cpu = sched_edge_idle_fastest_cpu(pset, thread);
++	if (fastest_cpu >= 0) {
++		return processor_array[fastest_cpu];
++	}
++#endif /* CONFIG_SCHED_EDGE */
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or

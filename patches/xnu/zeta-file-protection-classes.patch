@@ -1,0 +1,297 @@
+diff -ru a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+--- a/bsd/kern/kern_descrip.c	2026-12-26 07:34:18.208990658 -0500
++++ b/bsd/kern/kern_descrip.c	2026-12-26 07:34:18.285896981 -0500
+@@ -4484,7 +4484,12 @@
+ 
+ 		VATTR_INIT(&va);
+ 		VATTR_WANTED(&va, va_dataprotect_class);
+-		error = VNOP_GETATTR(vp, &va, &context);
++		error = vnode_class_get(vp, &va.va_dataprotect_class, &context);
++		if (error == 0) {
++			VATTR_SET_SUPPORTED(&va, va_dataprotect_class);
++		} else {
++			error = VNOP_GETATTR(vp, &va, &context);
++		}
+ 		if (!error) {
+ 			if (VATTR_IS_SUPPORTED(&va, va_dataprotect_class)) {
+ 				*retval = va.va_dataprotect_class;
+@@ -4537,7 +4542,10 @@
+ 		VATTR_INIT(&va);
+ 		VATTR_SET(&va, va_dataprotect_class, tmp);
+ 
+-		error = VNOP_SETATTR(vp, &va, ctx);
++		error = vnode_class_set(vp, (uint32_t)tmp, ctx);
++		if (error == ENOTSUP) {
++			error = VNOP_SETATTR(vp, &va, ctx);
++		}
+ 
+ 		vnode_put(vp);
+ 		break;
+diff -ru a/bsd/sys/mount_internal.h b/bsd/sys/mount_internal.h
+--- a/bsd/sys/mount_internal.h	2026-12-26 07:34:34.153649986 -0500
++++ b/bsd/sys/mount_internal.h	2026-12-26 07:34:34.256461383 -0500
+@@ -434,6 +434,12 @@
+ void mount_iterate_unlock(mount_t);
+ void mount_lock_renames(mount_t);
+ void mount_unlock_renames(mount_t);
++/* The protection classes of files where the storage has none (vfs/kpi_vfs.c) */
++bool     mount_keeps_classes(mount_t mp);
++uint32_t mount_flags_told(mount_t mp);
++int      vnode_class_get(vnode_t vp, uint32_t *class, vfs_context_t ctx);
++int      vnode_class_set(vnode_t vp, uint32_t class, vfs_context_t ctx);
++void     vnode_class_created(vnode_t dvp, vnode_t vp, bool asked, uint32_t class, vfs_context_t ctx);
+ void mount_ref(mount_t, int);
+ void mount_drop(mount_t, int);
+ int  mount_refdrain(mount_t);
+diff -ru a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+--- a/bsd/vfs/kpi_vfs.c	2026-12-26 07:34:18.215510543 -0500
++++ b/bsd/vfs/kpi_vfs.c	2026-12-26 07:43:50.607676998 -0500
+@@ -83,6 +83,9 @@
+ #include <sys/kauth.h>
+ #include <sys/mount.h>
+ #include <sys/mount_internal.h>
++#include <sys/content_protection.h>
++#include <sys/cprotect.h>
++#include <sys/uio_internal.h>
+ #include <sys/time.h>
+ #include <sys/disk.h>
+ #include <sys/vnode_internal.h>
+@@ -2894,6 +2897,103 @@
+  *		kauth_cred_guid2gid:	???
+  *		vfs_update_vfsstat:	???
+  */
++/*
++ * The protection classes of files and folders. On an iPhone they pick the key a file is encrypted with. The Surface Duo 2's storage
++ * has no such keys and APFS then drops a folder's class, refuses A, B and E for a file and calls every file C, so iOS takes its own
++ * folders for damaged and cannot create protected files. The class is kept here in a hidden attribute, like the ACLs of a file
++ * system without them: it can be set and read, and what is created in a folder inherits it, as on an iPhone. What has none is D
++ * (not protected), which is what is true for all of them here.
++ */
++#define VNODE_CLASS_XATTR "com.apple.system.protection-class"
++
++bool
++mount_keeps_classes(mount_t mp)
++{
++	return !strcmp(mp->mnt_vfsstat.f_fstypename, "apfs");
++}
++
++/* The flags for programs: iOS sets classes only where the volume says that it keeps them */
++uint32_t
++mount_flags_told(mount_t mp)
++{
++	uint32_t flags = mp->mnt_flag & MNT_VISFLAGMASK;
++
++	return mount_keeps_classes(mp) && !(flags & MNT_RDONLY) ? flags | MNT_CPROTECT : flags;
++}
++
++static bool
++vnode_keeps_class(vnode_t vp)
++{
++	return (vp->v_type == VREG || vp->v_type == VDIR) && vnode_mount(vp) && mount_keeps_classes(vnode_mount(vp)) &&
++	       !vnode_isnamedstream(vp);
++}
++
++/* false: the file or folder has no class of its own */
++static bool
++vnode_class_read(vnode_t vp, uint32_t *class, vfs_context_t ctx)
++{
++	uint32_t value = 0;
++	size_t length = 0;
++	char buffer[UIO_SIZEOF(1)] __attribute__((aligned(8)));
++	uio_t uio = uio_createwithbuffer(1, 0, UIO_SYSSPACE, UIO_READ, buffer, sizeof(buffer));
++
++	if (uio_addiov(uio, CAST_USER_ADDR_T(&value), sizeof(value)) ||
++	    vn_getxattr(vp, VNODE_CLASS_XATTR, uio, &length, XATTR_NOSECURITY, ctx) || uio_resid(uio) != 0 ||
++	    !cp_is_valid_class(vp->v_type == VDIR, (int32_t)value)) {
++		return false;
++	}
++	*class = value;
++	return true;
++}
++
++/* ENOTSUP: ask the file system instead */
++int
++vnode_class_get(vnode_t vp, uint32_t *class, vfs_context_t ctx)
++{
++	if (!vnode_keeps_class(vp)) {
++		return ENOTSUP;
++	}
++	if (!vnode_class_read(vp, class, ctx)) {
++		*class = PROTECTION_CLASS_D;
++	}
++	return 0;
++}
++
++int
++vnode_class_set(vnode_t vp, uint32_t class, vfs_context_t ctx)
++{
++	uint32_t there;
++	char buffer[UIO_SIZEOF(1)] __attribute__((aligned(8)));
++	uio_t uio;
++	int error;
++
++	if (!vnode_keeps_class(vp)) {
++		return ENOTSUP;
++	}
++	if (vnode_vfsisrdonly(vp)) {
++		return EROFS;
++	}
++	if (!cp_is_valid_class(vp->v_type == VDIR, (int32_t)class)) {
++		return EINVAL;
++	}
++	if (vnode_class_read(vp, &there, ctx) && there == class) {
++		return 0;
++	}
++	uio = uio_createwithbuffer(1, 0, UIO_SYSSPACE, UIO_WRITE, buffer, sizeof(buffer));
++	error = uio_addiov(uio, CAST_USER_ADDR_T(&class), sizeof(class));
++	return error ? error : vn_setxattr(vp, VNODE_CLASS_XATTR, uio, XATTR_NOSECURITY, ctx);
++}
++
++/* After a creation in the folder dvp: the class that was asked for, or else the folder's */
++void
++vnode_class_created(vnode_t dvp, vnode_t vp, bool asked, uint32_t class, vfs_context_t ctx)
++{
++	if (vnode_keeps_class(vp) && (asked || (dvp && vnode_keeps_class(dvp) && vnode_class_read(dvp, &class, ctx) &&
++	    class != PROTECTION_CLASS_DIR_NONE))) {
++		(void)vnode_class_set(vp, class, ctx);
++	}
++}
++
+ int
+ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ {
+@@ -2939,6 +3039,14 @@
+ 		goto out;
+ 	}
+ 
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
++		uint32_t class;
++
++		if (vnode_class_get(vp, &class, ctx) == 0) {
++			VATTR_RETURN(vap, va_dataprotect_class, class);
++		}
++	}
++
+ 	/*
+ 	 * If extended security data was requested but not returned, try the fallback
+ 	 * path.
+@@ -3242,7 +3350,19 @@
+ 	active = vap->va_active & ~VNODE_ATTR_RDONLY;
+ #endif
+ 
+-	error = VNOP_SETATTR(vp, vap, ctx);
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    (error = vnode_class_set(vp, vap->va_dataprotect_class, ctx)) != ENOTSUP) {
++		if (error) {
++			goto out;
++		}
++		/* the file system does not get to see it: it would refuse some of them */
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++		error = vap->va_active ? VNOP_SETATTR(vp, vap, ctx) : 0;
++		VATTR_SET_ACTIVE(vap, va_dataprotect_class);
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++	} else {
++		error = VNOP_SETATTR(vp, vap, ctx);
++	}
+ 
+ 	if ((error == 0) && !VATTR_ALL_SUPPORTED(vap)) {
+ 		error = vnode_setattr_fallback(vp, vap, ctx);
+diff -ru a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+--- a/bsd/vfs/vfs_attrlist.c	2026-12-26 07:34:34.158208658 -0500
++++ b/bsd/vfs/vfs_attrlist.c	2026-12-26 07:34:41.014078841 -0500
+@@ -1581,7 +1581,7 @@
+ 		ab.actual.volattr |= ATTR_VOL_NAME;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTFLAGS) {
+-		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag);
++		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag | mount_flags_told(mnt));
+ 		ab.actual.volattr |= ATTR_VOL_MOUNTFLAGS;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTEDDEVICE) {
+diff -ru a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c	2026-12-26 07:34:18.199198106 -0500
++++ b/bsd/vfs/vfs_subr.c	2026-12-26 07:34:34.262206688 -0500
+@@ -82,6 +82,7 @@
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+ #include <sys/mount_internal.h>
++#include <sys/cprotect.h>
+ #include <sys/time.h>
+ #include <sys/lock.h>
+ #include <sys/vnode.h>
+@@ -5039,7 +5040,7 @@
+ 			struct user64_statfs *sfs = &sfsbuf->osfs64;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++			sfs->f_flags = mount_flags_told(mp);
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 			sfs->f_bsize = (user64_long_t)sp->f_bsize;
+ 			sfs->f_iosize = (user64_long_t)sp->f_iosize;
+@@ -5060,7 +5061,7 @@
+ 			long temp;
+ 
+ 			bzero(sfs, sizeof(*sfs));
+-			sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++			sfs->f_flags = mount_flags_told(mp);
+ 			sfs->f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 
+ 			/*
+@@ -8249,6 +8250,16 @@
+ 		return error;
+ 	}
+ 
++	/* kept beside the file, see vnode_class_get(); the file system would refuse some classes */
++	const bool class_asked = VATTR_IS_ACTIVE(vap, va_dataprotect_class) && vnode_mount(dvp) && mount_keeps_classes(vnode_mount(dvp));
++	if (class_asked) {
++		if (!cp_is_valid_class(vap->va_type == VDIR, (int32_t)vap->va_dataprotect_class)) {
++			error = EINVAL;
++			goto out;
++		}
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++
+ 	if (vap->va_type != VREG && (fmode != 0 || (flags & VN_CREATE_DOOPEN) || statusp)) {
+ 		panic("Open parameters, but not a regular file.");
+ 	}
+@@ -8284,6 +8295,10 @@
+ 	vp = *vpp;
+ 	old_error = error;
+ 
++	if (vp && (!batched || !statusp || (*statusp & COMPOUND_OPEN_STATUS_DID_CREATE))) {
++		vnode_class_created(dvp, vp, class_asked, class_asked ? vap->va_dataprotect_class : 0, ctx);
++	}
++
+ 	/*
+ 	 * If some of the requested attributes weren't handled by the VNOP,
+ 	 * use our fallback code.
+diff -ru a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c	2026-12-26 07:34:18.204066790 -0500
++++ b/bsd/vfs/vfs_syscalls.c	2026-12-26 07:34:18.283405293 -0500
+@@ -3830,7 +3830,7 @@
+ 	sfs->f_fsid = vsfs->f_fsid;
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+-	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++	sfs->f_flags = mount_flags_told(mp);
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = vfs_getextflags(mp);
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+@@ -14524,7 +14524,7 @@
+ 		struct user64_statfs sfs;
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		sfs.f_flags = mount_flags_told(mp);
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
+@@ -14550,7 +14550,7 @@
+ 		my_size = copy_size = sizeof(sfs);
+ 		bzero(&sfs, my_size);
+ 
+-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++		sfs.f_flags = mount_flags_told(mp);
+ 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 

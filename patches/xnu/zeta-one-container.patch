@@ -1,0 +1,57 @@
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index b32d4fd..fedb6cd 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -748,6 +748,44 @@ vfs_statfs(mount_t mp)
+ 	return &mp->mnt_vfsstat;
+ }
+ 
++/*
++ * On an iPhone the system, preboot and data volumes share one container as large as the SSD, and each reports the size and the free
++ * space of all of it. Here the system image is a partition of its own; iOS must see the same numbers. package/ZetaSsd.cpp sets the size.
++ */
++uint64_t zeta_container_blocks;
++
++static void
++zeta_one_container(mount_t mp, struct vfs_attr *vfa, vfs_context_t ctx)
++{
++	const char *name = vfs_statfs(mp)->f_mntonname;
++	struct vfs_attr data;
++	mount_t other;
++	int error;
++
++	if (!zeta_container_blocks || !(vfa->f_active & (VFSATTR_f_blocks | VFSATTR_f_bfree | VFSATTR_f_bavail | VFSATTR_f_ffree))) {
++		return;
++	}
++	if (strcmp(name, "/private/var")) {
++		if ((strcmp(name, "/") && strcmp(name, "/private/preboot")) || !(other = vfs_getvfs_by_mntonname(__DECONST(char *, "/private/var")))) {
++			return;
++		}
++		VFSATTR_INIT(&data);
++		VFSATTR_WANTED(&data, f_bfree);
++		VFSATTR_WANTED(&data, f_bavail);
++		VFSATTR_WANTED(&data, f_ffree);
++		error = VFS_GETATTR(other, &data, ctx);
++		mount_iterdrop(other);
++		if (error) {
++			return;
++		}
++		vfa->f_bfree = data.f_bfree;
++		vfa->f_bavail = data.f_bavail;
++		vfa->f_files += data.f_ffree - vfa->f_ffree;
++		vfa->f_ffree = data.f_ffree;
++	}
++	vfa->f_blocks = zeta_container_blocks;
++}
++
+ int
+ vfs_getattr(mount_t mp, struct vfs_attr *vfa, vfs_context_t ctx)
+ {
+@@ -766,6 +804,7 @@ vfs_getattr(mount_t mp, struct vfs_attr *vfa, vfs_context_t ctx)
+ 		}
+ 	}
+ 
++	zeta_one_container(mp, vfa, ctx);
+ 	return 0;
+ }
+ 

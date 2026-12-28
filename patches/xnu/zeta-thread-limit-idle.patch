@@ -1,0 +1,38 @@
+The CPU limit of a thread holds it only while no processor is idle (see the comment).
+
+--- a/osfmk/kern/ledger.c	2026-12-27 16:49:55.790330940 -0500
++++ b/osfmk/kern/ledger.c	2026-12-27 16:50:05.020666875 -0500
+@@ -2032,6 +2032,22 @@
+ }
+ 
+ 
++/*
++ * zeta: a thread's own CPU limit keeps a thread of fixed priority from starving the others: BaseBoard asks for 90 % of 30 ms for
++ * the main thread of the user interface. While a processor is idle nothing starves, and holding the thread only delays it.
++ */
++static bool
++ledger_processor_is_idle(void)
++{
++	for (unsigned int i = 0; i < MAX_CPUS; i++) {
++		const processor_t processor = processor_array[i];
++		if (processor != PROCESSOR_NULL && processor->state == PROCESSOR_IDLE) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ /* return KERN_SUCCESS to continue, KERN_FAILURE to restart */
+ static kern_return_t
+ ledger_perform_blocking(ledger_t l)
+@@ -2057,6 +2073,10 @@
+ 			continue;
+ 		}
+ 
++		if (l == current_thread()->t_threadledger && ledger_processor_is_idle()) {
++			continue;
++		}
++
+ 		/* Prepare to sleep until the resource is refilled */
+ 		ret = assert_wait_deadline(le, THREAD_INTERRUPTIBLE,
+ 		    le->le_last_refill + le->le_refill_period);

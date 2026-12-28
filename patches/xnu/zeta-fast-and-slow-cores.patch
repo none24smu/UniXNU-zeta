@@ -1,0 +1,91 @@
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -93,7 +93,9 @@
+ MACHINE_FLAGS_ARM64_T8142 = -DARM64_BOARD_CONFIG_T8142 			-mcpu=apple-m4+memtag+predres2
+ 
+ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a+sme2
+-MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
++# Zeta: every SM8350 core implements ARMv8.2. Locks and counters then use its atomic instructions, not load/store-exclusive
++# loops, and the scheduler of mixed cores (osfmk/kern/sched_clutch.c) requires them.
++MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -march=armv8.2-a -D__ARM_ARCH_8_2__=1
+ 
+ 
+ #
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1379,6 +1379,26 @@
+ 	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
+ }
+ 
++#if CONFIG_SCHED_EDGE
++/*
++ * Zeta: the pset a new thread group prefers. Apple's performance controller names one for every group and
++ * QoS; without it every group would keep the boot pset, the slow cores. Utility and background work starts
++ * there and everything else on the fast cores, from where it spills when they are loaded.
++ */
++static pset_id_t
++sched_edge_default_preferred_pset(sched_bucket_t bucket)
++{
++	const pset_type_t type = (bucket == TH_BUCKET_SHARE_UT || bucket == TH_BUCKET_SHARE_BG) ? PSET_AMP_E : PSET_AMP_P;
++
++	for (pset_id_t pset_id = 0; pset_id < sched_num_psets; pset_id++) {
++		if (pset_array[pset_id] != PROCESSOR_SET_NULL && pset_array[pset_id]->pset_type == type) {
++			return pset_id;
++		}
++	}
++	return sched_boot_pset->pset_id;
++}
++#endif /* CONFIG_SCHED_EDGE */
++
+ /*
+  * sched_clutch_bucket_group_init()
+  *
+@@ -1401,7 +1421,11 @@
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
++#if CONFIG_SCHED_EDGE
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_edge_default_preferred_pset(bucket), relaxed);
++#else /* CONFIG_SCHED_EDGE */
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++#endif /* CONFIG_SCHED_EDGE */
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -6424,6 +6448,13 @@
+ 			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+ 				/* Set tunables for an edge based on the pset types at either ends of it */
+ 				sched_clutch_edge edge_config = edge_config_defaults[src_pset->pset_type][dst_pset->pset_type];
++				/*
++				 * Zeta: utility work prefers the slow cores (sched_edge_default_preferred_pset) but may use idle fast ones.
++				 * A more important bucket must be allowed what a less important one is (sched_edge_config_verify()).
++				 */
++				if (bucket != TH_BUCKET_SHARE_BG && src_pset->pset_type == PSET_AMP_E && dst_pset->pset_type == PSET_AMP_P) {
++					edge_config = weighted_spill;
++				}
+ #if HAS_MCORE && CONFIG_SCHED_PERF_ISLANDS
+ 				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
+ 					if (bucket == TH_BUCKET_SHARE_BG) {
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -19,6 +19,9 @@
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+ 
++/* Zeta: SM8350 has four Cortex-A55 and four faster cores (three Cortex-A78, one Cortex-X1); /cpus names them E and P. */
++#define __ARM_AMP__               1
++
+ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
+ #define __ARM_PAN_AVAILABLE__      1
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -309,7 +309,7 @@
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8 /* SM8550 (sheng) and SM8350 (zeta) have eight cores */
+-#define MAX_CPU_CLUSTERS               1
++#define MAX_CPU_CLUSTERS               2
+ 
+ #define NO_XNU_PLATFORM_ERROR_HANDLER  1
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */

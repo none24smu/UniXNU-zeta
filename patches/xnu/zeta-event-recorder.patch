@@ -1,0 +1,21 @@
+The event recorder's start is written for early boot, where nothing may block. Zeta's kernel shell starts it on a running
+phone (trace): the thread map, which allocates, is taken with interrupts on.
+
+--- a/bsd/kern/kdebug.c
++++ b/bsd/kern/kdebug.c
+@@ -3427,12 +3427,13 @@
+ 	 * Hold off interrupts between getting a thread map and enabling trace
+ 	 * and until the early traces are recorded.
+ 	 */
+-	bool s = ml_set_interrupts_enabled(false);
+-
+ 	if (!(opts & KDOPT_ATBOOT)) {
++		/* zeta: it allocates, which a running system only does with interrupts on. */
+ 		_threadmap_init();
+ 	}
+ 
++	bool s = ml_set_interrupts_enabled(false);
++
+ 	kdbg_set_tracing_enabled(true, KDEBUG_ENABLE_TRACE);
+ 
+ 	if ((opts & KDOPT_ATBOOT)) {

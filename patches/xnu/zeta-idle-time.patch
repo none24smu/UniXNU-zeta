@@ -1,0 +1,21 @@
+--- a/osfmk/kern/recount.c	2026-12-27 01:03:52.656924485 -0500
++++ b/osfmk/kern/recount.c	2026-12-27 01:03:52.659548057 -0500
+@@ -1633,3 +1633,18 @@
+ 	assert(_topo_allocates[topo]);
+ 	zfree(_recount_usage_zones[topo], usage);
+ }
++
++/* Zeta: how long a processor has idled so far, in mach_absolute_time units, for the clock speed governor (package/ZetaPace.inc). */
++uint64_t zeta_processor_idle_time(unsigned int cpu);
++uint64_t
++zeta_processor_idle_time(unsigned int cpu)
++{
++	processor_t processor = cpu < MAX_CPUS ? processor_array[cpu] : PROCESSOR_NULL;
++	if (processor == PROCESSOR_NULL) {
++		return 0;
++	}
++	struct recount_usage usage = { 0 };
++	uint64_t idle_time = 0;
++	recount_processor_usage(&processor->pr_recount, &usage, &idle_time);
++	return idle_time;
++}

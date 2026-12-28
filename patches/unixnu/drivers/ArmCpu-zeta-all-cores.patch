@@ -1,0 +1,65 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -162,7 +162,7 @@
+ // Group 1 non-secure, priority 0xa0, the given trigger and routed to the boot CPU (GICD_IROUTER, affinity routing is on),
+ // then enabled. The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
+ // An SPI without a handler is counted and disabled instead of being acknowledged forever.
+-#define ARMCPU_SPI_SLOTS 16
++#define ARMCPU_SPI_SLOTS 48
+ struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count;};
+ static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
+ static volatile uint32_t gSpiUsed = 0;
+@@ -416,7 +416,7 @@
+   info.phys_id = physical;
+   info.log_id = logicalId;
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
+-  info.cluster_type = ml_get_boot_cluster_type ();
++  info.cluster_type = ml_get_topology_info ()->cpus[logicalId].cluster_type;
+   // XNU 12377 calls processor_boot() inside ml_processor_register(). Its
+   // scheduler can unmask IRQ before this call returns, so the per-CPU target
+   // must exist before registration (sleh_irq calls it without a null check).
+@@ -521,7 +521,7 @@
+   info.phys_id = static_cast<uint32_t> (affinity);
+   info.log_id = logicalId;
+   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
+-  info.cluster_type = ml_get_boot_cluster_type ();
++  info.cluster_type = ml_get_topology_info ()->cpus[logicalId].cluster_type;
+   perfmon_interrupt_handler_func pmi = nullptr;
+   armcpu_smp_psci_rc[logicalId] = -2000;   // CPU_ON not issued; startCPU replaces it with the call's result
+   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+@@ -570,6 +570,9 @@
+   smpStep (self->logicalId, 3);
+   // Blocks until the new core reaches the scheduler; a core that never arrives only stalls this helper thread.
+   processor_start (self->machProcessor);
++  // Every core has reached the scheduler: let it set its rules between the slow and the fast cores, as Apple's platform expert does.
++  static uint32_t running = 1;
++  if (__atomic_add_fetch (&running, 1U, __ATOMIC_ACQ_REL) == static_cast<uint32_t> (ml_get_max_cpu_number ()) + 1) { ml_cpu_init_completed (); }
+   thread_terminate (current_thread ());
+ }
+ 
+@@ -782,6 +782,7 @@
+ 
+ // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
+-extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
++// One at a time (armcpu_spi_attach): drivers register from threads of their own, and the table and GICD_ICFGR are read and written back.
++static IOReturn attachSpi (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+                                        uint32_t *readback, uint64_t *router)
+ {
+   if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
+@@ -812,6 +813,16 @@
+   if (router != nullptr) { *router = *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid); }
+   return kIOReturnSuccess;
+ }
+ 
++extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
++                                       uint32_t *readback, uint64_t *router)
++{
++  static volatile uint32_t busy = 0;
++  while (__atomic_exchange_n (&busy, 1U, __ATOMIC_ACQUIRE) != 0) { IOSleep (1); }
++  const IOReturn status = attachSpi (intid, edge, handler, context, readback, router);
++  __atomic_store_n (&busy, 0U, __ATOMIC_RELEASE);
++  return status;
++}
++
+ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
+ {

@@ -1,0 +1,89 @@
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -322,6 +322,26 @@
+  */
+ static IORecursiveLock    * sKextLock                  = NULL;
+ 
++/* For OSMetaClass::preModLoad. False before there is a lock, while the kernel's own classes are made. */
++bool OSKextLockForClasses(void);
++void OSKextUnlockForClasses(void);
++
++bool
++OSKextLockForClasses(void)
++{
++	if (!sKextLock) {
++		return false;
++	}
++	IORecursiveLockLock(sKextLock);
++	return true;
++}
++
++void
++OSKextUnlockForClasses(void)
++{
++	IORecursiveLockUnlock(sKextLock);
++}
++
+ static OSSharedPtr<OSDictionary>   sKextsByID;
+ static OSSharedPtr<OSDictionary>   sExcludeListByID;
+ static OSKextVersion               sExcludeListVersion        = 0;
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -105,9 +105,13 @@
+ 	unsigned int   capacity;
+ 	unsigned int   count;
+ 	OSMetaClass ** classes;
++	bool           kextLocked;
+ } * sStalled;
+ IOLock * sStalledClassesLock = NULL;
+ 
++extern bool OSKextLockForClasses(void);
++extern void OSKextUnlockForClasses(void);
++
+ struct ExpansionData {
+ 	OSOrderedSet    * instances;
+ 	OSKext          * kext;
+@@ -779,6 +783,13 @@
+ void *
+ OSMetaClass::preModLoad(const char * kextIdentifier)
+ {
++	/*
++	 * A kext is loaded with the kext lock held and takes sStalledClassesLock under it; postModLoad asks for the kext lock with
++	 * sStalledClassesLock held. A driver built into the kernel registers its classes here without the kext lock: when a kext
++	 * was loaded at the same moment both waited for each other for ever, no kext started any more and there was no root volume.
++	 */
++	const bool kextLocked = OSKextLockForClasses();
++
+ 	IOLockLock(sStalledClassesLock);
+ 
+ 	assert(sStalled == NULL);
+@@ -797,6 +808,7 @@
+ 	sStalled->capacity = kKModCapacityIncrement;
+ 	sStalled->count    = 0;
+ 	sStalled->kextIdentifier = kextIdentifier;
++	sStalled->kextLocked = kextLocked;
+ 
+ 	// keep sStalledClassesLock locked until postModLoad
+ 
+@@ -965,7 +977,9 @@
+ 	OSSafeReleaseNULL(myKextName);
+ 	OSSafeReleaseNULL(myKext);
+ 
++	bool kextLocked = false;
+ 	if (sStalled) {
++	        kextLocked = sStalled->kextLocked;
+ 	        OSMETA_ACCUMSIZE(-(sStalled->capacity * sizeof(OSMetaClass *) +
+ 	            sizeof(*sStalled)));
+ 	        kfree_type(OSMetaClass *, sStalled->capacity, sStalled->classes);
+@@ -974,6 +988,9 @@
+ 	}
+ 
+ 	IOLockUnlock(sStalledClassesLock);
++	if (kextLocked) {
++		OSKextUnlockForClasses();
++	}
+ 
+ 	return result;
+ }

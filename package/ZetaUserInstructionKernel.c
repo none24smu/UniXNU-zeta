@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Opt-in scalar CSSC fallback. No memory instruction or pointer-policy emulation.
+// Opt-in scalar CSSC fallback, and SHA-3/SHA-512. No memory instruction or pointer-policy emulation.
 #include <sys/types.h>
 #include <sys/proc.h>
 #include <sys/codesign.h>
@@ -10,6 +10,8 @@
 #include "ZetaUserInstructionCompat.h"
 
 #if ZETA_KERNEL_JS_EMULATION
+#include "ZetaUserInstructionVector.h"
+#include "ZetaJsUserFpState.h"
 extern int zeta_js_instruction_compat(arm_saved_state_t *, uint32_t);
 #endif
 
@@ -18,6 +20,7 @@ extern int zeta_js_instruction_compat(arm_saved_state_t *, uint32_t);
 // diagnostic interface, not a permission grant for unsigned code.
 volatile uint32_t zeta_cssc_compat_mode = UINT32_MAX;
 volatile uint64_t zeta_cssc_compat_stats[8];
+extern uint32_t zeta_user_instruction_fast;
 enum { Calls, Emulated, Disabled, PolicyDenied, BadState, FetchChanged, Unsupported, BadResult };
 static void count(unsigned slot) {
     __atomic_fetch_add(&zeta_cssc_compat_stats[slot], 1, __ATOMIC_RELAXED);
@@ -69,6 +72,17 @@ int zeta_user_instruction_compat(arm_saved_state_t *saved, uint32_t instruction)
     if (copyin(pc, &checked, sizeof(checked)) || checked != instruction) {
         count(FetchChanged); return 0;
     }
+#if ZETA_KERNEL_JS_EMULATION
+    // SHA-3 and SHA-512: the whole vector bank was saved on the way in and is loaded from there on the way out.
+    if ((instruction >> 24) == 0xce) {
+        arm_neon_saved_state64_t *neon = zeta_js_user_neon_snapshot(saved);
+        if (!neon) { count(BadState); return 0; }
+        if (!ZetaUserInstructionVector(instruction, (uint64_t (*)[2])(void *)&neon->v)) { count(Unsupported); return 0; }
+        add_user_saved_state_pc(saved, 4);
+        count(Emulated);
+        return 1;
+    }
+#endif
     ZetaUserInstructionState state = {0};
     for (unsigned i = 0; i < 29; ++i) state.x[i] = (uint64_t)get_saved_state_reg(saved, i);
     state.x[29] = (uint64_t)get_saved_state_fp(saved);
@@ -93,5 +107,7 @@ int zeta_user_instruction_compat(arm_saved_state_t *saved, uint32_t instruction)
     // ZR destinations still complete, preserving all user register values.
     add_user_saved_state_pc(saved, 4);
     count(Emulated);
+    // From here on the exception vector does the scalar instructions itself (patches/xnu/zeta-user-instruction-fast-path.patch).
+    if (enabled == 2) __atomic_store_n(&zeta_user_instruction_fast, 1, __ATOMIC_RELAXED);
     return 1;
 }

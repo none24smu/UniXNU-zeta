@@ -1,0 +1,40 @@
+Count the pages that lose the write-combined memory type, so the GPU driver walks its pages only when one did.
+
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10829,6 +10829,20 @@
+ 	}
+ }
+ 
++/*
++ * Zeta: counts the pages that stop being write-combined. The GPU driver looks for such pages of its own before a submission, and
++ * needs to only when the count moved (NativeAdrenoVm::reassertWriteCombined).
++ */
++volatile uint32_t zeta_combined_lost;
++
++static inline void
++zeta_note_combined(unsigned int wimg_bits_prev)
++{
++	if (wimg_bits_prev == VM_WIMG_WCOMB) {
++		__atomic_fetch_add(&zeta_combined_lost, 1, __ATOMIC_SEQ_CST);
++	}
++}
++
+ /**
+  * Updates the pp_attr_table entry indexed by pai with cacheattr atomically.
+  *
+@@ -10932,5 +10946,6 @@
+ 			/* Update the cache attributes in PTE and PP_ATTR table. */
+ 			if (wimg_bits_new != wimg_bits_prev) {
+ 				tlb_flush_pass_needed |= pmap_update_cache_attributes_locked(pn, cacheattr, false);
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
++				zeta_note_combined(wimg_bits_prev);
+ 			}
+@@ -11161,6 +11176,7 @@
+ 	}
+ 
+ 	if (wimg_bits_new != wimg_bits_prev) {
++		zeta_note_combined(wimg_bits_prev);
+ 		pmap_update_cache_attributes_locked(pn, cacheattr, true);
+ 	}
+ 

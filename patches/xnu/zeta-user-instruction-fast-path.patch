@@ -1,0 +1,230 @@
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -373,6 +373,13 @@
+ #endif /* HAS_MTE */
+ 
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
++
++/*
++ * Zeta: the largest entry of ptov_table (physical address, length, kernel address), which holds the pages
++ * of user programs, and whether the exception vector may use it (el0_synchronous_vector_64_long).
++ */
++SECURITY_READ_ONLY_LATE(uint64_t) zeta_ptov_main[3];
++uint32_t zeta_user_instruction_fast = 0;
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+ #define ARM64_PAGE_UNGUARDED (0)
+@@ -1619,6 +1626,9 @@
+ 	qsort(temp_ptov_table, PTOV_TABLE_SIZE, sizeof(temp_ptov_table[0]), cmp_ptov_entries);
+ 
+ 	memcpy(ptov_table, temp_ptov_table, sizeof(ptov_table));
++	zeta_ptov_main[0] = ptov_table[0].pa;
++	zeta_ptov_main[1] = ptov_table[0].len;
++	zeta_ptov_main[2] = ptov_table[0].va;
+ }
+ 
+ #else
+@@ -1646,6 +1656,9 @@
+ 	qsort(temp_ptov_table, PTOV_TABLE_SIZE, sizeof(temp_ptov_table[0]), cmp_ptov_entries);
+ 
+ 	memcpy(ptov_table, temp_ptov_table, sizeof(ptov_table));
++	zeta_ptov_main[0] = ptov_table[0].pa;
++	zeta_ptov_main[1] = ptov_table[0].len;
++	zeta_ptov_main[2] = ptov_table[0].va;
+ }
+ 
+ #endif // XNU_MONITOR
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -979,7 +979,191 @@
+ 	mov		sp, x1
+ .endmacro
+ 
++/*
++ * Zeta: user programs built for FEAT_CSSC use CTZ, CNT, ABS and the integer minimum and maximum in their hottest
++ * paths (operator new, the Swift runtime's dictionaries), and this processor traps on them, some hundred thousand
++ * times a second. They only compute a register, so they are done right here, on the exception stack with interrupts
++ * masked. Whatever is not one of them, or cannot be read, goes the ordinary way with its registers untouched.
++ *
++ * The instruction is read through the physical aperture, at the address the translation of the program counter for EL0
++ * gives, because a fault could not be taken here.
++ */
+ el0_synchronous_vector_64_long:
++	stp		x0, x1, [sp, #-16]!
++	mrs		x0, ESR_EL1
++	lsr		w0, w0, #ESR_EC_SHIFT
++	cbz		w0, Lzeta_uncategorized				// ESR_EC_UNCATEGORIZED
++Lzeta_ordinary:
++	ldp		x0, x1, [sp], #16
++	b		Lel0_synchronous_ordinary
++
++Lzeta_uncategorized:
++	adrp	x0, EXT(zeta_user_instruction_fast)@page
++	ldr		w0, [x0, EXT(zeta_user_instruction_fast)@pageoff]
++	cbz		w0, Lzeta_ordinary
++	sub		sp, sp, #240
++	// Registers x0 to x30 at eight times their number; 31 reads as zero.
++	stp		x2, x3, [sp, #16]
++	ldp		x2, x3, [sp, #240]
++	stp		x2, x3, [sp, #0]
++	stp		x4, x5, [sp, #32]
++	stp		x6, x7, [sp, #48]
++	stp		x8, x9, [sp, #64]
++	stp		x10, x11, [sp, #80]
++	stp		x12, x13, [sp, #96]
++	stp		x14, x15, [sp, #112]
++	stp		x16, x17, [sp, #128]
++	stp		x18, x19, [sp, #144]
++	stp		x20, x21, [sp, #160]
++	stp		x22, x23, [sp, #176]
++	stp		x24, x25, [sp, #192]
++	stp		x26, x27, [sp, #208]
++	stp		x28, x29, [sp, #224]
++	stp		x30, xzr, [sp, #240]
++
++	mrs		x0, ELR_EL1
++	at		s1e0r, x0
++	isb		sy
++	mrs		x1, PAR_EL1
++	tbnz	x1, #0, Lzeta_refused
++	and		x1, x1, #0x0000fffffffff000
++	bfxil	x1, x0, #0, #12
++	adrp	x0, EXT(zeta_ptov_main)@page
++	add		x0, x0, EXT(zeta_ptov_main)@pageoff
++	ldp		x3, x4, [x0]
++	sub		x1, x1, x3
++	cmp		x1, x4
++	b.hs	Lzeta_refused
++	ldr		x3, [x0, #16]
++	ldr		w2, [x3, x1]					// The instruction
++
++	ubfx	x3, x2, #5, #5
++	ldr		x4, [sp, x3, lsl #3]				// Its first operand
++	mov		w6, #0xf000
++	movk	w6, #0x7fe0, lsl #16
++	and		w6, w2, w6
++	mov		w7, #0x6000
++	movk	w7, #0x1ac0, lsl #16
++	cmp		w6, w7
++	b.eq	Lzeta_minmax_register
++	ubfx	w6, w2, #20, #11
++	cmp		w6, #0x11c
++	b.eq	Lzeta_minmax_immediate
++	ubfx	w6, w2, #10, #21
++	mov		w7, #0xb006
++	movk	w7, #0x16, lsl #16
++	subs	w6, w6, w7
++	b.eq	Lzeta_ctz
++	cmp		w6, #2
++	b.eq	Lzeta_abs
++	b.hi	Lzeta_refused
++
++	// CNT, without touching the vector registers
++	tbnz	w2, #31, 1f
++	mov		w4, w4
++1:
++	lsr		x5, x4, #1
++	and		x5, x5, #0x5555555555555555
++	sub		x4, x4, x5
++	lsr		x5, x4, #2
++	and		x5, x5, #0x3333333333333333
++	and		x4, x4, #0x3333333333333333
++	add		x4, x4, x5
++	add		x4, x4, x4, lsr #4
++	and		x4, x4, #0x0f0f0f0f0f0f0f0f
++	mov		x5, #0x0101010101010101
++	mul		x4, x4, x5
++	lsr		x4, x4, #56
++	b		Lzeta_result
++
++Lzeta_ctz:
++	tbnz	w2, #31, 1f
++	rbit	w4, w4
++	clz		w4, w4
++	b		Lzeta_result
++1:
++	rbit	x4, x4
++	clz		x4, x4
++	b		Lzeta_result
++
++Lzeta_abs:
++	tbnz	w2, #31, 1f
++	cmp		w4, #0
++	cneg	w4, w4, lt
++	b		Lzeta_result
++1:
++	cmp		x4, #0
++	cneg	x4, x4, lt
++	b		Lzeta_result
++
++Lzeta_minmax_register:
++	ubfx	x3, x2, #16, #5
++	ldr		x5, [sp, x3, lsl #3]
++	ubfx	w6, w2, #10, #2					// Bit 0: unsigned, bit 1: the minimum
++	b		Lzeta_minmax
++Lzeta_minmax_immediate:
++	ubfx	w6, w2, #18, #2
++	sbfx	x5, x2, #10, #8
++	tbz		w6, #0, Lzeta_minmax
++	ubfx	x5, x2, #10, #8
++Lzeta_minmax:
++	tbnz	w2, #31, 2f
++	tbnz	w6, #0, 1f
++	sxtw	x4, w4
++	sxtw	x5, w5
++	b		2f
++1:
++	mov		w4, w4
++	mov		w5, w5
++2:
++	cmp		x4, x5
++	tbnz	w6, #0, 3f
++	csel	x7, x4, x5, gt
++	csel	x3, x4, x5, lt
++	b		4f
++3:
++	csel	x7, x4, x5, hi
++	csel	x3, x4, x5, lo
++4:
++	tst		w6, #2
++	csel	x4, x7, x3, eq
++
++Lzeta_result:
++	tbnz	w2, #31, 1f
++	mov		w4, w4
++1:
++	and		x3, x2, #31
++	str		x4, [sp, x3, lsl #3]
++	mrs		x3, ELR_EL1
++	add		x3, x3, #4
++	msr		ELR_EL1, x3
++	ldp		x4, x5, [sp, #32]
++	ldp		x6, x7, [sp, #48]
++	ldp		x8, x9, [sp, #64]
++	ldp		x10, x11, [sp, #80]
++	ldp		x12, x13, [sp, #96]
++	ldp		x14, x15, [sp, #112]
++	ldp		x16, x17, [sp, #128]
++	ldp		x18, x19, [sp, #144]
++	ldp		x20, x21, [sp, #160]
++	ldp		x22, x23, [sp, #176]
++	ldp		x24, x25, [sp, #192]
++	ldp		x26, x27, [sp, #208]
++	ldp		x28, x29, [sp, #224]
++	ldr		x30, [sp, #240]
++	ldp		x2, x3, [sp, #16]
++	ldp		x0, x1, [sp], #256
++	eret
++	dsb		nsh								// No speculation past the return
++	isb		sy
++
++Lzeta_refused:
++	ldp		x6, x7, [sp, #48]
++	ldp		x4, x5, [sp, #32]
++	ldp		x2, x3, [sp, #16]
++	ldp		x0, x1, [sp], #256
++
++Lel0_synchronous_ordinary:
+ 	EL0_64_VECTOR	sync
+ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh

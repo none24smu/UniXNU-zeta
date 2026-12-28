@@ -1,0 +1,313 @@
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -53,6 +53,9 @@
+ 	struct kern_work_interval_workload_id_args workload_id_args;
+ 	mach_port_name_t port_name;
+ 
++	struct work_interval_instance_params instance_params;
++	struct kern_work_interval_instance_args instance_args;
++
+ 	switch (operation) {
+ 	case WORK_INTERVAL_OPERATION_CREATE:
+ 		return ENOTSUP;
+@@ -265,6 +268,48 @@
+ 
+ 		break;
+ 
++	case WORK_INTERVAL_OPERATION_START:
++	case WORK_INTERVAL_OPERATION_UPDATE:
++	case WORK_INTERVAL_OPERATION_FINISH:
++		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0 || uap->len < sizeof(instance_params)) {
++			return EINVAL;
++		}
++		if ((error = copyin(uap->arg, &instance_params, sizeof(instance_params)))) {
++			return error;
++		}
++		if (operation != WORK_INTERVAL_OPERATION_START && instance_params.wiip_instance == 0) {
++			return 0;       /* its start was ignored */
++		}
++
++		/* No privilege check: only a thread that joined the work interval may tell of its periods. */
++		instance_args = (struct kern_work_interval_instance_args) {
++			.operation          = operation,
++			.flags              = instance_params.wiip_flags,
++			.work_interval_id   = uap->work_interval_id,
++			.instance_id        = operation == WORK_INTERVAL_OPERATION_START ? 0 : instance_params.wiip_instance,
++			.start              = instance_params.wiip_start,
++			.finish             = instance_params.wiip_finish,
++			.deadline           = instance_params.wiip_deadline,
++			.complexity         = instance_params.wiip_complexity,
++		};
++
++		kret = kern_work_interval_instance(current_thread(), &instance_args);
++		if (kret != KERN_SUCCESS) {
++			return EINVAL;
++		}
++
++		instance_params.wiip_instance = instance_args.instance_id;
++		instance_params.wiip_data.external_wakeups = instance_args.external_wakeups;
++		instance_params.wiip_data.total_wakeups = instance_args.total_wakeups;
++		instance_params.wiip_data.user_time = instance_args.user_time;
++		instance_params.wiip_data.system_time = instance_args.system_time;
++		instance_params.wiip_data.cycles = instance_args.cycles;
++		instance_params.wiip_data.instructions = instance_args.instructions;
++		if ((error = copyout(&instance_params, uap->arg, sizeof(instance_params)))) {
++			return error;
++		}
++		break;
++
+ 	default:
+ 		return ENOTSUP;
+ 	}
+diff --git a/bsd/sys/work_interval.h b/bsd/sys/work_interval.h
+--- a/bsd/sys/work_interval.h
++++ b/bsd/sys/work_interval.h
+@@ -296,6 +296,9 @@
+ #define WORK_INTERVAL_OPERATION_NOTIFY  0x00000003      /* arg is a work_interval_notification_t */
+ #define WORK_INTERVAL_OPERATION_CREATE2 0x00000004      /* arg is a work_interval_create_params */
+ #define WORK_INTERVAL_OPERATION_JOIN    0x00000005      /* arg is a port_name */
++#define WORK_INTERVAL_OPERATION_START   0x00000006      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_UPDATE  0x00000007      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_FINISH  0x00000008      /* arg is a work_interval_instance_params */
+ #define WORK_INTERVAL_OPERATION_GET_FLAGS 0x00000009    /* arg is a port name */
+ #define WORK_INTERVAL_OPERATION_SET_NAME  0x0000000a    /* arg is name string (char[WORK_INTERVAL_NAME_MAX])*/
+ #define WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID  0x0000000b    /* arg is a work_interval_workload_id_params */
+@@ -328,6 +331,26 @@
+ };
+ typedef struct work_interval_notification *work_interval_notification_t;
+ 
++/* One period of a work interval, as libsystem_kernel's work_interval_instance_start, _update and _finish hand it in. */
++struct work_interval_instance_params {
++	uint64_t        wiip_id;
++	uint64_t        wiip_instance;          /* out param of the start */
++	uint64_t        wiip_start;
++	uint64_t        wiip_finish;
++	uint64_t        wiip_deadline;
++	uint64_t        wiip_complexity;
++	uint32_t        wiip_flags;
++	uint32_t        wiip_reserved;
++	struct {                                /* out params, with WORK_INTERVAL_FLAG_ENABLE_TELEMETRY_DATA */
++		uint32_t        external_wakeups;
++		uint32_t        total_wakeups;
++		uint64_t        user_time;
++		uint64_t        system_time;
++		uint64_t        cycles;
++		uint64_t        instructions;
++	} wiip_data;
++};
++
+ struct work_interval_create_params {
+ 	uint64_t        wicp_id;          /* in/out param */
+ 	mach_port_name_t wicp_port;       /* in/out param */
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -54,6 +54,7 @@
+ #include <pexpert/arm64/apple_arm64_cpu.h>
+ 
+ #include <mach/machine.h>
++#include <sys/work_interval.h>
+ #include <mach/machine/sdt.h>
+ 
+ #if !HAS_CONTINUOUS_HWCLOCK
+@@ -793,6 +794,37 @@
+ 
+ 
+ void
++machine_work_interval_instance(thread_t thread, struct kern_work_interval_instance_args *args)
++{
++	if (sched_perfcontrol_work_interval_ctl == sched_perfcontrol_work_interval_ctl_default) {
++		return;
++	}
++	perfcontrol_state_t state = FIND_PERFCONTROL_STATE(thread);
++	struct perfcontrol_work_interval_instance instance = {
++		.ctl            = args->operation == WORK_INTERVAL_OPERATION_START ? WORK_INTERVAL_START :
++	    args->operation == WORK_INTERVAL_OPERATION_UPDATE ? WORK_INTERVAL_UPDATE : WORK_INTERVAL_FINISH,
++		.create_flags   = args->flags,
++		.complexity     = args->complexity,
++		.thread_id      = thread->thread_id,
++		.work_interval_id = args->work_interval_id,
++		.instance_id    = args->instance_id,
++		.start          = args->start,
++		.finish         = args->finish,
++		.deadline       = args->deadline,
++	};
++#if CONFIG_THREAD_GROUPS
++	struct thread_group *tg = thread_group_get(thread);
++	instance.thread_group_id = thread_group_get_id(tg);
++	instance.thread_group_data = thread_group_get_machine_data(tg);
++#endif
++	sched_perfcontrol_work_interval_ctl(state, &instance);
++	if (args->operation == WORK_INTERVAL_OPERATION_START) {
++		args->instance_id = instance.instance_id;
++	}
++}
++
++
++void
+ machine_perfcontrol_deadline_passed(uint64_t deadline)
+ {
+ 	if (sched_perfcontrol_deadline_passed != sched_perfcontrol_deadline_passed_default) {
+diff --git a/osfmk/kern/machine.h b/osfmk/kern/machine.h
+--- a/osfmk/kern/machine.h
++++ b/osfmk/kern/machine.h
+@@ -140,6 +140,7 @@
+     uint64_t realtime_max_latency);
+ 
+ extern void machine_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
++extern void machine_work_interval_instance(thread_t thread, struct kern_work_interval_instance_args *args);
+ 
+ 
+ extern void machine_perfcontrol_deadline_passed(uint64_t deadline);
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -905,6 +905,8 @@
+ 		/* Update the runnable thread count */
+ 		new_run_count = SCHED(run_count_incr)(thread);
+ 
++		work_interval_count_wakeup(thread, cthread, aticontext != FALSE);
++
+ #if CONFIG_SCHED_AUTO_JOIN
+ 		if (aticontext == FALSE && work_interval_should_propagate(cthread, thread)) {
+ 			work_interval_auto_join_propagate(cthread, thread);
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -30,6 +30,7 @@
+ #include <sys/work_interval.h>
+ 
+ #include <kern/work_interval.h>
++#include <kern/recount.h>
+ 
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -195,6 +196,10 @@
+ 	wi_class_t wi_class;
+ 	uint8_t wi_class_offset;
+ 
++	/* counted while the telemetry data is enabled */
++	_Atomic uint32_t wi_external_wakeups;   /* by a thread outside of the work interval */
++	_Atomic uint32_t wi_total_wakeups;
++
+ 	struct recount_work_interval wi_recount;
+ };
+ 
+@@ -1088,6 +1093,72 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++/* A thread of a work interval was made runnable. Called with that thread locked, which keeps its work interval in place. */
++void
++work_interval_count_wakeup(thread_t thread, thread_t waker, bool in_interrupt)
++{
++	struct work_interval *work_interval = thread->th_work_interval;
++
++	if (work_interval == NULL || !work_interval_telemetry_data_enabled(work_interval)) {
++		return;
++	}
++	os_atomic_inc(&work_interval->wi_total_wakeups, relaxed);
++	if (!in_interrupt && waker->th_work_interval != work_interval) {
++		os_atomic_inc(&work_interval->wi_external_wakeups, relaxed);
++	}
++}
++
++static _Atomic uint64_t unique_work_interval_instance_id = 0;
++
++/*
++ * The start, the update and the finish of one period (audio's render cycle, a frame), told by a thread that joined the work
++ * interval. Hands back what the work interval used up to now; its user takes the difference of two calls.
++ */
++kern_return_t
++kern_work_interval_instance(thread_t thread, struct kern_work_interval_instance_args *args)
++{
++	assert(thread == current_thread());
++
++	struct work_interval *work_interval = thread->th_work_interval;
++	const uint32_t has_workload = WORK_INTERVAL_WORKLOAD_ID_HAS_ID | WORK_INTERVAL_WORKLOAD_ID_COMPLEXITY_ALLOWED;
++
++	if (args->work_interval_id == 0 || work_interval == NULL || work_interval->wi_id != args->work_interval_id) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (args->flags & WORK_INTERVAL_FLAG_IGNORED) {
++		return KERN_SUCCESS;
++	}
++#if CONFIG_THREAD_GROUPS
++	if (thread->sched_flags & TH_SFLAG_THREAD_GROUP_AUTO_JOIN) {
++		return KERN_FAILURE;
++	}
++#endif /* CONFIG_THREAD_GROUPS */
++	if (args->complexity != 0 && (work_interval->wi_wlid_flags & has_workload) == WORK_INTERVAL_WORKLOAD_ID_HAS_ID) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	if (args->operation == WORK_INTERVAL_OPERATION_START) {
++		/* the performance controller may choose another one */
++		args->instance_id = os_atomic_inc(&unique_work_interval_instance_id, relaxed);
++	}
++	machine_work_interval_instance(thread, args);
++
++	if (work_interval_telemetry_data_enabled(work_interval)) {
++		struct recount_usage usage = { 0 };
++		struct recount_times_mach times;
++
++		recount_work_interval_usage(work_interval, &usage);
++		times = recount_usage_times_mach(&usage);
++		args->external_wakeups = os_atomic_load(&work_interval->wi_external_wakeups, relaxed);
++		args->total_wakeups = os_atomic_load(&work_interval->wi_total_wakeups, relaxed);
++		args->user_time = times.rtm_user;
++		args->system_time = times.rtm_system;
++		args->cycles = recount_usage_cycles(&usage);
++		args->instructions = recount_usage_instructions(&usage);
++	}
++	return KERN_SUCCESS;
++}
++
+ /* Start at 1, 0 is not a valid work interval ID */
+ static _Atomic uint64_t unique_work_interval_id = 1;
+ 
+diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
+--- a/osfmk/kern/work_interval.h
++++ b/osfmk/kern/work_interval.h
+@@ -51,6 +51,23 @@
+ 	uint16_t urgency;
+ };
+ 
++struct kern_work_interval_instance_args {
++	uint32_t operation;             /* WORK_INTERVAL_OPERATION_START, _UPDATE or _FINISH */
++	uint32_t flags;
++	uint64_t work_interval_id;
++	uint64_t instance_id;           /* out param of the start */
++	uint64_t start;
++	uint64_t finish;
++	uint64_t deadline;
++	uint64_t complexity;
++	uint32_t external_wakeups;      /* out params from here on */
++	uint32_t total_wakeups;
++	uint64_t user_time;
++	uint64_t system_time;
++	uint64_t cycles;
++	uint64_t instructions;
++};
++
+ struct kern_work_interval_create_args {
+ 	uint64_t        wica_id;          /* out param */
+ 	mach_port_name_t wica_port;        /* out param */
+@@ -131,6 +148,8 @@
+ extern kern_return_t
+ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
+ extern kern_return_t
++kern_work_interval_instance(thread_t thread, struct kern_work_interval_instance_args *args);
++extern kern_return_t
+ kern_work_interval_set_name(mach_port_name_t port_name, char *name, size_t len);
+ extern kern_return_t
+ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+@@ -152,6 +171,7 @@
+ 
+ extern kern_return_t work_interval_thread_terminate(thread_t thread);
+ extern int work_interval_get_priority(thread_t thread);
++extern void work_interval_count_wakeup(thread_t thread, thread_t waker, bool in_interrupt);
+ 
+ #endif /* MACH_KERNEL_PRIVATE */
+ 

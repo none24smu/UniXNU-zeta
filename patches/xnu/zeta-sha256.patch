@@ -1,0 +1,65 @@
+diff --git a/osfmk/corecrypto/ccsha256_ltc_compress.c b/osfmk/corecrypto/ccsha256_ltc_compress.c
+index 9c2f9ad..9f7202b 100644
+--- a/osfmk/corecrypto/ccsha256_ltc_compress.c
++++ b/osfmk/corecrypto/ccsha256_ltc_compress.c
+@@ -51,7 +51,9 @@
+ #include "cc_internal.h"
+ #include "ccsha2_internal.h"
+ 
+-#if !CC_KERNEL || !CC_USE_ASM
++#if defined(__arm64__)
++#include "zeta_sha256.c"
++#elif !CC_KERNEL || !CC_USE_ASM
+ 
+ #if CCSHA2_SHA256_USE_SHA512_K
+ #define K(i) ((uint32_t)(ccsha512_K[i] >> 32))
+diff --git a/osfmk/corecrypto/zeta_sha256.c b/osfmk/corecrypto/zeta_sha256.c
+new file mode 100644
+index 0000000..6daf32f
+--- /dev/null
++++ b/osfmk/corecrypto/zeta_sha256.c
+@@ -0,0 +1,44 @@
++/*
++ * Surface Duo 2 (zeta): SHA-256 with the processor's own instructions (ARMv8 SHA2, which every core of the SM8350 has). Corecrypto's public
++ * source only has the plain C version for other than Apple's build. The kernel hashes every block of the system volumes and every page of
++ * signed code. ccsha256_ltc_compress.c includes this file, and scripts/build-corecrypto-14.py compiles it for the crypto provider.
++ */
++#include <arm_neon.h>
++#include <corecrypto/ccsha2.h>
++#include "ccsha2_internal.h"
++
++__attribute__((target("sha2"))) void
++ccsha256_ltc_compress(ccdigest_state_t digest, size_t blocks, const void *in)
++{
++	uint32_t *state = ccdigest_u32(digest);
++	const uint8_t *data = in;
++	uint32x4_t abcd = vld1q_u32(state), efgh = vld1q_u32(state + 4);
++
++	while (blocks--) {
++		const uint32x4_t abcd0 = abcd, efgh0 = efgh;
++		uint32x4_t w0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data)));
++		uint32x4_t w1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 16)));
++		uint32x4_t w2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 32)));
++		uint32x4_t w3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 48)));
++
++		for (unsigned i = 0;; i += 4) {
++			const uint32x4_t k = vaddq_u32(w0, vld1q_u32(ccsha256_K + i)), before = abcd;
++
++			abcd = vsha256hq_u32(abcd, efgh, k);
++			efgh = vsha256h2q_u32(efgh, before, k);
++			if (i == 60) {
++				break;
++			}
++			const uint32x4_t next = vsha256su1q_u32(vsha256su0q_u32(w0, w1), w2, w3);
++			w0 = w1;
++			w1 = w2;
++			w2 = w3;
++			w3 = next;
++		}
++		abcd = vaddq_u32(abcd, abcd0);
++		efgh = vaddq_u32(efgh, efgh0);
++		data += 64;
++	}
++	vst1q_u32(state, abcd);
++	vst1q_u32(state + 4, efgh);
++}

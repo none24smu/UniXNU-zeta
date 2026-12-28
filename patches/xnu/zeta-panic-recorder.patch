@@ -1,0 +1,25 @@
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 48f9405..69f94c3 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1245,6 +1245,8 @@ panic_with_thread_context(unsigned int reason, void *ctx, uint64_t debugger_opti
+ }
+ #endif /* defined (__x86_64__) */
+ 
++void (*zeta_panic_recorder)(const char *format, va_list *arguments, unsigned long caller);
++
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wmissing-noreturn"
+ __mockable void
+@@ -1253,6 +1255,11 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ {
+ #pragma clang diagnostic pop
+ 
++	/* Surface Duo 2: write the message to the flash before anything of the panic itself can fail (package/ZetaPanic.c). It may not return */
++	if (zeta_panic_recorder) {
++		zeta_panic_recorder(panic_format_str, panic_args, panic_caller);
++	}
++
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
+ #endif

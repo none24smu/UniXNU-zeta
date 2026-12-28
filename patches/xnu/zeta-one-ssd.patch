@@ -1,0 +1,20 @@
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 344a372..e843e61 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -76,15 +76,6 @@ const char * gIOKernelConfigTables =
+     "     'IOProbeScore' = 30000:32;"
+     "     'IOResourceMatch' = IOBSD;"
+     "   },"
+-#endif
+-#if XNU_NATIVE_RAM_BLOCK
+-    "   {"
+-    "     'IOClass' = NativeRamBlock;"
+-    "     'IOMatchCategory' = NativeRamBlock;"
+-    "     'IOProviderClass' = IOResources;"
+-    "     'IOResourceMatch' = IOBSD;"
+-    "     'IOProbeScore' = 1000:32;"
+-    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"

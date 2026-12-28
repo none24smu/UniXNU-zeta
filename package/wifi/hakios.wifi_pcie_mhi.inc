@@ -155,8 +155,76 @@ static bool ipcr_transfer_event(unsigned channel, unsigned code, uint64_t pointe
 static void mhi_context_address(vm_offset_t context, unsigned offset, uint64_t address) {
     wr(context + offset, address); wr(context + offset + 4, address >> 32);
 }
+/*
+ * The radio's sleep (stock drivers/bus/mhi/core/mhi_pm.c). While doorbell 127 says 1 the radio stays in M0. Told 0, it reports M1 once
+ * it has nothing to do, the host answers with M2, and with ASPM the link rests as well. Doorbells may be rung in M2; everything else
+ * behind the first page of its registers needs it back in M0 (ath11k's pcic.c: wakeup and release around those accesses).
+ * radio_rests is set when the driver is up; before that the radio is kept awake as it was.
+ */
+#define RADIO_LINGER (30 * 19200ull)      /* awake this long after the last access, in 19.2 MHz ticks */
+static bool radio_rests, radio_awake = true;
+static uint64_t radio_used;
+static unsigned radio_sleeps, radio_wakes, radio_deaf, radio_waited;
+static bool radio_in_m0(void) {
+    for (unsigned i = 0; i < 2000; i++) {
+        if (((rd(bar, 0x48) >> 8) & 255) == 2) { if (i > radio_waited) { radio_waited = i; } return true; }
+        pause_us(10);
+    }
+    if (radio_deaf++ < 8) { hakiospcie_tl("wifi-pcie: the radio does not wake: MHI status %#x\n", rd(bar, 0x48)); }
+    return false;
+}
+/* With hakiospcie_window_lock held. */
+static void radio_hold(void) {
+    radio_used = mach_absolute_time();
+    if (!radio_rests || radio_awake) { return; }
+    mhi_write_address(mhi.channel_db + 127 * 8, 1);
+    radio_awake = true; radio_wakes++;
+    (void)radio_in_m0();
+}
+static void radio_hold_for_doorbell(void) {
+    lck_mtx_lock(&hakiospcie_window_lock);
+    radio_hold();
+    lck_mtx_unlock(&hakiospcie_window_lock);
+}
+/* The event "M1": it asks to sleep. Somebody may have asked for it at the same moment: then it is woken again at once. */
+static void radio_wants_sleep(void) {
+    if (!radio_rests) { return; }
+    lck_mtx_lock(&hakiospcie_window_lock);
+    wr(bar + 0x38, 4u << 8);
+    radio_sleeps++;
+    if (radio_awake) {
+        mhi_write_address(mhi.channel_db + 127 * 8, 0);
+        mhi_write_address(mhi.channel_db + 127 * 8, 1);
+        (void)radio_in_m0();
+    }
+    lck_mtx_unlock(&hakiospcie_window_lock);
+}
+/* The event "M0": the event rings' doorbells once more, as mhi_pm_m0_transition() rings them. */
+static void radio_woke(void) {
+    if (!radio_rests) { return; }
+    for (unsigned n = 0; n < 3; n++) { mhi_write_address(mhi.event_db + n * 8, WIFI_MHI_IOVA + mhi_ring_offset[n] + mhi.returned[n] * 16); }
+}
+/* From the worker: let it go when nobody has used it for a while. True: it is held, look again soon. */
+static bool radio_let_go(void) {
+    if (!radio_rests || !radio_awake) { return false; }
+    lck_mtx_lock(&hakiospcie_window_lock);
+    if (mach_absolute_time() - radio_used > RADIO_LINGER) {
+        mhi_write_address(mhi.channel_db + 127 * 8, 0);
+        radio_awake = false;
+    }
+    lck_mtx_unlock(&hakiospcie_window_lock);
+    return radio_awake;
+}
+/* The link's own sleep, in the stock order (pci-msm.c msm_pcie_config_l1): the host's end, then the radio's. */
+static void radio_link_rests(void) {
+    wr(parf + 0x20, rd(parf, 0x20) & ~(1u << 5));            /* PARF_PM_CTRL REQ_NOT_ENTR_L1 */
+    wr(dbi + 0x80, (rd(dbi, 0x80) & 0xffffu) | 2u);
+    wr(config + 0x80, (rd(config, 0x80) & 0xffffu) | 2u);
+    hakiospcie_tl("wifi-pcie: the link may sleep: host %#x radio %#x\n", rd(dbi, 0x80), rd(config, 0x80));
+}
 static void mhi_wake_pulse(void)
 {
+    radio_hold_for_doorbell();
     if (!wifi_db127) { return; }
     mhi_write_address(mhi.channel_db + 127 * 8, 1);
     mhi_write_address(mhi.channel_db + 127 * 8, 0);

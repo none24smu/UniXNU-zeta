@@ -78,6 +78,11 @@ void     lx_os_awdl_seen(const unsigned char *mac, int rssi, unsigned long long 
 void	 lx_os_awdl_action(const unsigned char *frame, unsigned length, unsigned frequency, int signal,
     unsigned long long timestamp);
 unsigned lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity);
+bool     lx_os_awdl_pending(void);			/* frames wait for lx_os_awdl_dequeue() */
+bool     lx_os_scan_cancelled(void);
+void     lx_os_net_address(const unsigned char *address);	/* en0 has another address */
+void     lx_os_capabilities(const void *ht, const void *vht, const void *he_mac, const void *he_phy, const void *he_mcs);
+void     lx_os_nan_heard(const void *message, unsigned length);	/* Wi-Fi Aware: the firmware says something (hakios.nan.c) */
 void	 lx_os_awdl_input(const unsigned char *frame, unsigned long length);
 
 /*

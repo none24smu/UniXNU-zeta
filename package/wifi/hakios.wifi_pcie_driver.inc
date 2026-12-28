@@ -112,6 +112,7 @@ uint32_t hakiospcie_wifi_register_read(uint32_t offset) {
         reg_read_calls++;
     }
     lck_mtx_lock(&hakiospcie_window_lock);
+    if (offset >= 0xfe0 && !driver_runtime.failed && bar) { radio_hold(); }
     if (driver_window(offset, &at)) { value = rd(bar, at); }
     lck_mtx_unlock(&hakiospcie_window_lock);
     return value;
@@ -124,6 +125,7 @@ void hakiospcie_wifi_register_write(uint32_t offset, uint32_t value) {
         reg_write_calls++;
     }
     lck_mtx_lock(&hakiospcie_window_lock);
+    if (offset >= 0xfe0 && !driver_runtime.failed && bar) { radio_hold(); }
     if (driver_window(offset, &at)) { wr(bar + at, value); }
     lck_mtx_unlock(&hakiospcie_window_lock);
 }
@@ -160,7 +162,46 @@ static int driver_send(const void *packet, unsigned length) {
 static void driver_wait(void) {
     lx_os_lock(); lx_os_sleep(&driver_runtime.wanted, 1000000); hakiospcie_lx_os_unlock();
 }
+/* MHI's event rings raise the last four of the radio's interrupts (radio_msi_address). */
+static bool mhi_interrupts;
+static volatile uint32_t mhi_arrived;
+static void mhi_interrupt(void *context, uint32_t intid) {
+    (void)context; (void)intid;
+    mhi_arrived = 1;
+    thread_wakeup((event_t)&driver_runtime.wanted);
+}
+static void mhi_interrupts_on(void) {
+    uint64_t address = radio_msi_address();
+    if (mhi_interrupts || !address || !msi_saved) { return; }
+    for (unsigned v = 0; v < 4; v++) {
+        if (gic_v3_spi_attach(WIFI_MSI_INTID + WIFI_MSI_MHI + v, true, mhi_interrupt, NULL) != KERN_SUCCESS) {
+            hakiospcie_tl("wifi-pcie: MHI interrupt %u is not to be had: its rings are looked at every millisecond\n", v);
+            return;
+        }
+    }
+    uint32_t control = rd(config, msi_offset) >> 16;
+    wr16(config + msi_offset + 2, control & ~1u);
+    wr(config + msi_offset + 4, (uint32_t)address);
+    if (control & 0x80) { wr(config + msi_offset + 8, (uint32_t)(address >> 32)); }
+    wr16(config + msi_data_offset, WIFI_MSI_INTID + WIFI_MSI_MHI);
+    wr16(config + msi_offset + 2, control | 1u);
+    mhi_interrupts = true;
+    hakiospcie_tl("wifi-pcie: MHI raises interrupts %u..%u\n", WIFI_MSI_INTID + WIFI_MSI_MHI, WIFI_MSI_INTID + WIFI_MSI_MHI + 3);
+}
+/* The worker's pause: until an interrupt; soon again while the radio is held awake, to let it go. */
+static void driver_pause(bool held) {
+    if (!mhi_interrupts || !radio_rests) { driver_wait(); return; }
+    lx_os_lock();
+    if (!mhi_arrived) { lx_os_sleep(&driver_runtime.wanted, held ? 20000000ull : 500000000ull); }
+    hakiospcie_lx_os_unlock();
+    mhi_arrived = 0;
+}
+static volatile int driver_start_result;
 static void driver_worker(void *unused) {
+    extern void (*zeta_before_reset)(void);
+    uint64_t radio_said = mach_absolute_time();
+    zeta_before_reset = hakiospcie_wifi_quiesce;
+    mhi_interrupts_on();
     (void)unused;
     hakios_qrtr_deliver(ipcr.announcement, ipcr.announcement_length);
     while (driver_runtime.wanted) {
@@ -179,7 +220,20 @@ static void driver_worker(void *unused) {
             kfree_data(packet, sizeof(*packet) + packet->length);
         }
         hakios_qrtr_poll();
-        driver_wait();
+        if (driver_start_result == 0 && !radio_rests && mhi_interrupts) {
+            lck_mtx_lock(&hakiospcie_window_lock);
+            radio_used = mach_absolute_time();
+            radio_link_rests();
+            radio_rests = true;
+            lck_mtx_unlock(&hakiospcie_window_lock);
+        }
+        if (radio_rests && mach_absolute_time() - radio_said > 60 * 19200000ull) {
+            radio_said = mach_absolute_time();
+            hakiospcie_tl("wifi-pcie: the radio slept %u times and was woken %u times (longest %u0 us), did not answer %u times; "
+                "MHI events %u, interrupts %llu\n", radio_sleeps, radio_wakes, radio_waited, radio_deaf, mhi.events,
+                (unsigned long long)(gic_v3_spi_count(828) + gic_v3_spi_count(829) + gic_v3_spi_count(830) + gic_v3_spi_count(831)));
+        }
+        driver_pause(radio_let_go());
     }
     driver_runtime.running = false;
 }
@@ -218,7 +272,7 @@ hakios_lx_built_in(void)
 	return lx_start != NULL;
 }
 
-static volatile int driver_start_result = -1;
+static volatile int driver_start_result = -1;   /* 0: the driver is up */
 
 static void
 driver_start_thread(void *unused)

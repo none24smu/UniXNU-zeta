@@ -217,7 +217,7 @@ lx_os_option(const char *name)
 	if (mode) {
 		if (!strcmp(name, "wifi_lx")) { return 2; }
 		if (!strcmp(name, "wifi_quiet")) { return 1; }
-		if (!strcmp(name, "wifi_irq")) { return 0; }
+		if (!strcmp(name, "wifi_irq")) { return 1; }
 		if (!strcmp(name, "wifi_scan")) { return mode == 23; }
 		if (!strcmp(name, "wifi_station")) { return mode == 24; }
 		if (!strcmp(name, "wifi_join")) { return 0; }
@@ -398,6 +398,14 @@ redwood_lx_net_early(void)
 
 	if (hakios_wifi_radio_address(address)) {
 		lx_os_net_attach(address);
+	}
+}
+
+void
+lx_os_net_address(const unsigned char *address)
+{
+	if (lx_link_attached) {
+		hakios_net_address(address);
 	}
 }
 

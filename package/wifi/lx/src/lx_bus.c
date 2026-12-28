@@ -334,7 +334,13 @@ bus_looks(void *argument)
 			mutex_unlock(&bus.service);
 		}
 		if (!more) {
-			lx_pause_ms(bus.irq ? 100 : 1);
+			/* (with interrupts the look only takes care of one that was lost, and each look wakes a sleeping radio) */
+			for (unsigned part = 0; bus.irq && bus.looking && part < 12; part++) {
+				lx_pause_ms(250);
+			}
+			if (!bus.irq) {
+				lx_pause_ms(1);
+			}
 		}
 	}
 	bus.looks = false;

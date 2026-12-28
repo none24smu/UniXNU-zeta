@@ -262,7 +262,19 @@ ticker(void *argument)
 		struct workqueue_struct *queue = NULL;
 
 		lx_os_lock();
-		lx_os_sleep(&jiffies, 2 * 1000000ull);
+		/* until the first of them is due, 50 ms at most; whoever adds one wakes this thread */
+		long wait = 50;
+		for (unsigned i = 0; i < nitems(armed); i++) {
+			if (armed[i] != NULL && (long)(armed[i]->expires - jiffies) < wait) {
+				wait = (long)(armed[i]->expires - jiffies);
+			}
+		}
+		for (unsigned i = 0; i < nitems(later); i++) {
+			if (later[i].work != NULL && (long)(later[i].when - jiffies) < wait) {
+				wait = (long)(later[i].when - jiffies);
+			}
+		}
+		lx_os_sleep(&jiffies, (wait < 1 ? 1 : wait) * 1000000ull);
 		jiffies = (unsigned long)((lx_os_nanoseconds() - began) / 1000000ull);
 		for (unsigned i = 0; i < nitems(armed) && due == NULL; i++) {
 			if (armed[i] != NULL && (long)(jiffies - armed[i]->expires) >= 0) {
@@ -318,6 +330,7 @@ linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed
 		later[slot].work = dwork;
 		later[slot].queue = wq;
 		later[slot].when = jiffies + delay;
+		lx_os_wakeup(&jiffies);
 	}
 	lx_os_unlock();
 	if (slot < 0) {
@@ -393,6 +406,7 @@ mod_timer(struct timer_list *timer, unsigned long expires)
 	timer->expires = expires;
 	if (slot >= 0) {
 		armed[slot] = timer;
+		lx_os_wakeup(&jiffies);
 	}
 	lx_os_unlock();
 	if (slot < 0) {
@@ -608,7 +622,7 @@ worker(void *argument)
 		queue->running = NULL;
 		lx_os_wakeup(&queue->running);
 		while (queue->count == 0) {
-			lx_os_sleep(queue, SLICE_NS);
+			lx_os_sleep(queue, 1000 * 1000000ull);	/* linux_queue_work_on() wakes it */
 		}
 		work = queue->waiting[queue->first];
 		queue->first = (queue->first + 1) % nitems(queue->waiting);
@@ -687,6 +701,26 @@ linux_cancel_work_sync(struct work_struct *work)
 		}
 	}
 	while (queue->running == work && queue->thread != lx_os_thread_self()) {
+		lx_os_sleep(&queue->running, SLICE_NS);
+		waited = true;
+	}
+	lx_os_unlock();
+	return (waited);
+}
+
+/* Until it has been done, if it waits or runs (not to be called from its own queue). True if there was anything to wait for. */
+bool
+linux_flush_work(struct work_struct *work)
+{
+	struct lx_workqueue *queue;
+	bool waited = false;
+
+	if (work->work_queue == NULL) {
+		return (false);
+	}
+	queue = __containerof(work->work_queue, struct lx_workqueue, shown);
+	lx_os_lock();
+	while ((atomic_read(&work->state) != WORK_IDLE || queue->running == work) && queue->thread != lx_os_thread_self()) {
 		lx_os_sleep(&queue->running, SLICE_NS);
 		waited = true;
 	}

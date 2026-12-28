@@ -38,6 +38,7 @@ extern "C" void lx_os_awdl_action(const unsigned char *, unsigned, unsigned, int
 extern "C" void lx_os_awdl_sync(unsigned);
 extern "C" bool HakiosAWDLRequested(void);
 extern "C" unsigned HakiosAWDLRole(void);
+extern "C" void HakiosNANEvent(uint32_t code, const void *data, unsigned length);
 
 class IO80211Controller : public IOService
 {
@@ -94,9 +95,9 @@ struct AwdlAction {
 };
 static_assert(sizeof(AwdlEvent) == 48 && sizeof(AwdlAction) == 72, "IO80211 P2P event ABI");
 
-class HakiosAwdlClient : public IOUserClient
+class IO80211APIUserClient : public IOUserClient
 {
-	OSDeclareDefaultStructors(HakiosAwdlClient);
+	OSDeclareDefaultStructors(IO80211APIUserClient);
 	enum { capacity = 65536 };
 	IOBufferMemoryDescriptor *ring;
 	IOBufferMemoryDescriptor *state;
@@ -104,12 +105,14 @@ class HakiosAwdlClient : public IOUserClient
 	uint32_t writeOffset;
 	uint16_t sequence;
 	bool listening;
-	HakiosAwdlClient *next;
+	char interface[16];                     /* whose events: the service's that was opened */
+	IO80211APIUserClient *next;
 	void halt();
 	IOReturn initialize();
 	void send(uint32_t, const void *, unsigned, const uint8_t *, unsigned);
 public:
 	virtual bool initWithTask(task_t, void *, UInt32, OSDictionary *) APPLE_KEXT_OVERRIDE;
+	virtual bool start(IOService *) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *,
 	    OSObject *, void *) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientMemoryForType(UInt32, IOOptionBits *, IOMemoryDescriptor **) APPLE_KEXT_OVERRIDE;
@@ -117,14 +120,15 @@ public:
 	virtual void free() APPLE_KEXT_OVERRIDE;
 	friend void lx_os_awdl_action(const unsigned char *, unsigned, unsigned, int, unsigned long long);
 	friend void lx_os_awdl_sync(unsigned);
+	friend void HakiosNANEvent(uint32_t, const void *, unsigned);
 };
 
-OSDefineMetaClassAndStructors(HakiosAwdlClient, IOUserClient);
+OSDefineMetaClassAndStructors(IO80211APIUserClient, IOUserClient);
 static IOLock *eventLock;
-static HakiosAwdlClient *listeners;
+static IO80211APIUserClient *listeners;
 
 bool
-HakiosAwdlClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
+IO80211APIUserClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
 {
 	if (type || !IOUserClient::initWithTask(task, security, type, properties)) {
 		return false;
@@ -135,8 +139,19 @@ HakiosAwdlClient::initWithTask(task_t task, void *security, UInt32 type, OSDicti
 	       setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, true);
 }
 
+bool
+IO80211APIUserClient::start(IOService *provider)
+{
+	OSObject *property = provider->copyProperty("IOInterfaceName");
+	OSString *name = OSDynamicCast(OSString, property);
+
+	strlcpy(interface, name ? name->getCStringNoCopy() : "awdl0", sizeof(interface));
+	OSSafeReleaseNULL(property);
+	return IOUserClient::start(provider);
+}
+
 IOReturn
-HakiosAwdlClient::initialize()
+IO80211APIUserClient::initialize()
 {
 	if (listening) {
 		return kIOReturnBusy;
@@ -158,11 +173,11 @@ HakiosAwdlClient::initialize()
 }
 
 void
-HakiosAwdlClient::halt()
+IO80211APIUserClient::halt()
 {
 	IOLockLock(eventLock);
 	if (listening) {
-		HakiosAwdlClient **p = &listeners;
+		IO80211APIUserClient **p = &listeners;
 		while (*p && *p != this) {
 			p = &(*p)->next;
 		}
@@ -178,7 +193,7 @@ HakiosAwdlClient::halt()
 }
 
 IOReturn
-HakiosAwdlClient::clientClose()
+IO80211APIUserClient::clientClose()
 {
 	halt();
 	terminate();
@@ -186,7 +201,7 @@ HakiosAwdlClient::clientClose()
 }
 
 void
-HakiosAwdlClient::free()
+IO80211APIUserClient::free()
 {
 	halt();
 	OSSafeReleaseNULL(state);
@@ -195,7 +210,7 @@ HakiosAwdlClient::free()
 }
 
 IOReturn
-HakiosAwdlClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+IO80211APIUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
 	if (!ring || !state || (type != 1 && type != 2)) {
 		return kIOReturnBadArgument;
@@ -207,7 +222,7 @@ HakiosAwdlClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemo
 }
 
 IOReturn
-HakiosAwdlClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
+IO80211APIUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
     OSObject *, void *)
 {
 	switch (selector) {
@@ -253,7 +268,7 @@ HakiosAwdlClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
 		listeners = this;
 		listening = true;
 		IOLockUnlock(eventLock);
-		IOLog("HakiosWLAN: awdl0 event listener registered\n");
+		IOLog("HakiosWLAN: %s event listener registered\n", interface);
 		return kIOReturnSuccess;
 	case 3:
 		return initialize();
@@ -266,7 +281,7 @@ HakiosAwdlClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
 }
 
 void
-HakiosAwdlClient::send(uint32_t code, const void *header, unsigned headerSize, const uint8_t *body, unsigned length)
+IO80211APIUserClient::send(uint32_t code, const void *header, unsigned headerSize, const uint8_t *body, unsigned length)
 {
 	uint32_t *offsets = (uint32_t *)state->getBytesNoCopy();
 	uint8_t *bytes = (uint8_t *)ring->getBytesNoCopy();
@@ -300,7 +315,7 @@ HakiosAwdlClient::send(uint32_t code, const void *header, unsigned headerSize, c
 	event.seconds = seconds;
 	event.microseconds = micros;
 	event.sequence = ++sequence;
-	memcpy(event.name, "awdl0", 6);
+	memcpy(event.name, interface, sizeof(event.name));
 	uint8_t *record = bytes + writeOffset;
 	memcpy(record, &event, sizeof(event));
 	memcpy(record + sizeof(event), header, headerSize);
@@ -341,8 +356,10 @@ lx_os_awdl_sync(unsigned role)
 	}
 	if (role != HakiosAWDLRole()) {
 		__atomic_store_n(&syncRole, role, __ATOMIC_RELEASE);
-		for (HakiosAwdlClient *client = listeners; client; client = client->next) {
-			client->send(46, &role, sizeof(role), nullptr, 0);
+		for (IO80211APIUserClient *client = listeners; client; client = client->next) {
+			if (strcmp(client->interface, "awdl0") == 0) {
+				client->send(46, &role, sizeof(role), nullptr, 0);
+			}
 		}
 		IOLog("HakiosWLAN: AWDL sync role %u\n", role);
 	}
@@ -365,8 +382,26 @@ lx_os_awdl_action(const unsigned char *frame, unsigned length, unsigned frequenc
 	action.macTime = (uint32_t)timestamp;
 	action.tsf = timestamp;
 	IOLockLock(eventLock);
-	for (HakiosAwdlClient *client = listeners; client; client = client->next) {
-		client->send(48, &action, sizeof(action), frame + 24, length - 24);
+	for (IO80211APIUserClient *client = listeners; client; client = client->next) {
+		if (strcmp(client->interface, "awdl0") == 0) {
+			client->send(48, &action, sizeof(action), frame + 24, length - 24);
+		}
+	}
+	IOLockUnlock(eventLock);
+}
+
+/* An event of Wi-Fi Aware's interface (hakios.nan.c). */
+void
+HakiosNANEvent(uint32_t code, const void *data, unsigned length)
+{
+	if (!eventLock) {
+		return;
+	}
+	IOLockLock(eventLock);
+	for (IO80211APIUserClient *client = listeners; client; client = client->next) {
+		if (strcmp(client->interface, "nan0") == 0) {
+			client->send(code, data, length, nullptr, 0);
+		}
 	}
 	IOLockUnlock(eventLock);
 }
@@ -406,6 +441,25 @@ void
 HakiosWLANStart(const char * interface, const uint8_t * address)
 {
 	static IO80211Controller *radio;
+	if (strcmp(interface, "nan0") == 0) {
+		IO80211P2PInterface *aware = OSTypeAlloc(IO80211P2PInterface);
+		if (!radio || !eventLock || !aware || !aware->init()) {
+			OSSafeReleaseNULL(aware);
+			return;
+		}
+		aware->setProperty(kIOUserClientClassKey, "IO80211APIUserClient");
+		aware->setProperty("IOInterfaceName", interface);
+		aware->setProperty("BSD Name", interface);
+		aware->setProperty("IOInterfaceNamePrefix", "nan");
+		aware->setProperty("IOInterfaceUnit", 0ULL, 32);
+		aware->setProperty("IOInterfaceType", 6ULL, 32);
+		aware->setProperty("IOMACAddress", (void *)address, 6);
+		aware->setProperty("IO80211VirtualInterfaceRole", "WiFi-Aware Discovery");
+		if (publish(aware, radio, "HakiosNAN")) {
+			aware->release();
+		}
+		return;
+	}
 	if (strcmp(interface, "awdl0") == 0) {
 		IO80211P2PInterface *peer = OSTypeAlloc(IO80211P2PInterface);
 		if (!radio || !peer || !peer->init()) {
@@ -417,7 +471,7 @@ HakiosWLANStart(const char * interface, const uint8_t * address)
 			peer->release();
 			return;
 		}
-		peer->setProperty(kIOUserClientClassKey, "HakiosAwdlClient");
+		peer->setProperty(kIOUserClientClassKey, "IO80211APIUserClient");
 		peer->setProperty("IOInterfaceName", interface);
 		peer->setProperty("BSD Name", interface);
 		peer->setProperty("IOInterfaceNamePrefix", "awdl");

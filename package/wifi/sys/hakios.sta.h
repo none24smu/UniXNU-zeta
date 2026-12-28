@@ -20,7 +20,6 @@
 #include <stdint.h>
 
 #define HAKIOS_STA_ELEMENTS_MOST       1024
-#define HAKIOS_STA_COUNTRY            "CN"
 
 /* One access point, as a scan heard it. */
 struct hakios_sta_bss {
@@ -49,6 +48,7 @@ enum { HAKIOS_STA_OPEN, HAKIOS_STA_WPA2_PSK };
 struct hakios_sta_join {
 	uint8_t ssid[32], ssid_length;
 	uint8_t bssid[6];                       /* all zero: the access point of that name heard best */
+	uint8_t own[6];                         /* the address to be known by on this network (iOS's private address); all zero: the radio's */
 	int security;
 	uint8_t pmk[32];                        /* WPA2 with a passphrase: the key made of the passphrase and the name ... */
 	uint8_t passphrase[64], passphrase_length;      /* ... or, if this is not empty, the passphrase itself */
@@ -61,6 +61,18 @@ struct hakios_sta_state {
 	enum hakios_sta_phase phase;
 	struct hakios_sta_bss bss;             /* the network joined or being joined */
 	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
+};
+
+/* What the radio counted since the time before (measure()). */
+struct hakios_sta_link {
+	uint32_t interval_ms;
+	int16_t rssi, noise;                    /* dBm; 0: not known */
+	bool busy_known;                        /* the channel's time: */
+	uint16_t channel_ms;                    /* how much of it was watched ... */
+	uint8_t busy, busy_self, busy_other;    /* ... and in % of that: in use at all, by us and our access point, by others */
+	uint32_t tx_frames, tx_failed, tx_retries, rx_frames;
+	uint32_t tx_kbps, rx_kbps;              /* the rates last used; 0: not known */
+	uint32_t beacons, beacons_due;          /* of our access point; due 0: the firmware keeps them to itself */
 };
 
 #define HAKIOS_STA_CHANNEL_PASSIVE     1u      /* the radio may only listen there */
@@ -86,6 +98,13 @@ struct hakios_sta_ops {
 	unsigned (*channels)(struct hakios_sta_channel *channels, unsigned most);      /* what the radio may tune to */
 	int (*powersave)(bool on);
 	int (*awdl_listen)(unsigned frequency); /* initial social channel, MHz */
+	int (*measure)(struct hakios_sta_link *link);          /* the network joined; EBUSY: not now (may be NULL) */
+	bool (*finish_loss)(void);              /* false if the lost peer was already removed (may be NULL) */
+	void (*country)(char *country);         /* where the radio is: two letters and a 0 (4 bytes); as state() */
+	/* the key a name and a password make, 32 bytes */
+	void (*pmk)(const uint8_t *password, unsigned length, const uint8_t *name, unsigned name_length, uint8_t *key);
+	int (*nan)(const void *message, unsigned length);       /* Wi-Fi Aware: a message for the firmware (may be NULL) */
+	int (*readdress)(const uint8_t *address);              /* another address of its own, before a join (may be NULL) */
 	uint8_t address[6];
 };
 
@@ -108,22 +127,25 @@ bool     hakios_sta_present(void);
 int      hakios_sta_ask_power(bool on);
 int      hakios_sta_ask_scan(const struct hakios_sta_scan *what);
 int      hakios_sta_ask_join(const struct hakios_sta_join *what);
-/* ... and joined again whenever the radio is turned on, until some other network is asked for */
-int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);
 int      hakios_sta_ask_leave(void);
 int      hakios_sta_ask_powersave(bool on);
+int      hakios_sta_ask_nan(const void *message, unsigned length);     /* Wi-Fi Aware, in the order asked */
 bool     hakios_sta_is_powersave(void);
 bool     hakios_sta_busy(void);                                        /* something asked for is not over yet */
 bool     hakios_sta_powered(void);
 void     hakios_sta_awdl_wake(void);
+void     hakios_sta_clear_heard(void);
+bool     hakios_sta_country(char *country);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */
 bool     hakios_sta_heard(unsigned index, struct hakios_sta_bss *bss);
 void     hakios_sta_state(struct hakios_sta_state *state);
 unsigned hakios_sta_channels(struct hakios_sta_channel *channels, unsigned most);
 bool     hakios_sta_address(uint8_t *address);
+bool     hakios_sta_pmk(const uint8_t *password, unsigned length, const uint8_t *name, unsigned name_length, uint8_t *key);
 
 /* ---- the listener: bsd/dev/hakios_apple80211.c ---- */
 void     hakios_apple80211_event(enum hakios_sta_event event, int status);
+void     hakios_apple80211_measured(const struct hakios_sta_link *link);
 void     hakios_apple80211_summary(void);                              /* what was asked in this run, to the log */
 #endif
 

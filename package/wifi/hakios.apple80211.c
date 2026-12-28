@@ -46,6 +46,21 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
+static bool has_capabilities;                   /* the radio's 802.11n/ac/ax abilities (lx_80211.c, once) */
+static uint8_t has_ht[28], has_vht[14], has_he_mac[6], has_he_phy[11], has_he_mcs[8];
+void lx_os_capabilities(const void *ht, const void *vht, const void *he_mac, const void *he_phy, const void *he_mcs);
+
+void
+lx_os_capabilities(const void *ht, const void *vht, const void *he_mac, const void *he_phy, const void *he_mcs)
+{
+	memcpy(has_ht, ht, sizeof(has_ht));
+	memcpy(has_vht, vht, sizeof(has_vht));
+	memcpy(has_he_mac, he_mac, sizeof(has_he_mac));
+	memcpy(has_he_phy, he_phy, sizeof(has_he_phy));
+	memcpy(has_he_mcs, he_mcs, sizeof(has_he_mcs));
+	has_capabilities = true;
+}
+
 extern int hakios_log(const char *format, ...) __printflike(1, 2);
 #undef printf
 #define printf hakios_log
@@ -84,8 +99,10 @@ type_name(int32_t type)
 		{ 117, "AWDL_SYNC_ENABLED" }, { 120, "AWDL_PEER_SERVICE_REQUEST" },
 		{ 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
 		{ 389, "USERSPACE_P2P_OPTIONS" }, { 415, "POST_PRESENCE_DONE" }, { 423, "COUNTRY_BAND_SUPPORT" },
-		{ 450, "GATEWAY_ADDRESS" }, { 482, "INTERFACE_SETTING" },
-		{ 564, "EVENT_FILTER" }, { 566, "HAS_BATTERY" },
+		{ 390, "BEACON_SCAN_CACHE_REQ" }, { 450, "GATEWAY_ADDRESS" }, { 470, "DHCP_RENEWAL_DATA" },
+		{ 471, "MOVING_NETWORK" }, { 482, "INTERFACE_SETTING" }, { 483, "EXTERNAL_POWER_STATE" },
+		{ 560, "PROTOCOL_CLEANUP_COMPLETE" }, { 564, "EVENT_FILTER" }, { 566, "HAS_BATTERY" },
+		{ 571, "DEVICE_ORIENTATION" }, { 572, "ACCESSORY_STATE" }, { 575, "OS_ELIGIBILITY" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -196,6 +213,12 @@ struct apple80211_assoc_26 {
 	uint8_t rest[0x38c - 0x8c];
 };
 
+/*
+ * iOS 27 (24A94425) sends 656 bytes: the same as far as the key's end, less behind it (IO80211's _performAssociation: request 20,
+ * length 0x290; the name's length at 0x10, the access point at 0x34, the key's length, kind and bytes at 0x40, 0x44 and 0x4c).
+ */
+#define ASSOC_27_LENGTH         0x290
+
 #define CIPHER_PMK              6
 #define CIPHER_PASSPHRASE       10
 
@@ -204,10 +227,18 @@ struct apple80211_ssid_changed {
 	uint32_t version, ssid_length;
 	uint8_t ssid[32];
 };
+/* The event of an access point come or gone, as iOS 27 takes it (CoreWiFi drops any other length). The address first, no
+ * version; the channel where Apple's driver of macOS 26 has it, whose event ends with the reason at 0x14. What iOS 27 has
+ * put before the reason is not known; CoreWiFi does not read it. */
 struct apple80211_bssid_changed {
-	uint32_t version;
-	uint8_t bssid[6], unused[10];
+	uint8_t bssid[6], unused_0[2];
+	struct apple80211_channel channel;
+	uint32_t unused_1;
+	uint32_t reason;
 };
+enum { BSSID_REASON_LINK_DOWN = 2, BSSID_REASON_JOIN = 3 };     /* (1 none, 4 roamed, 5 its primary link) */
+_Static_assert(sizeof(struct apple80211_bssid_changed) == 0x1c && offsetof(struct apple80211_bssid_changed, reason) == 0x18,
+    "the access point's event as iOS 27 has it");
 
 /* the power event's data (IO80211's apple80211_power_data: the radio's new state) */
 struct apple80211_power_changed {
@@ -225,16 +256,40 @@ struct apple80211_link_changed {
 	uint8_t unused_3[4];
 };
 
-/* LQM event data (iOS 26 requires 0x1d8 bytes and reads the RSSI valid flag at +0 and its value at +4) */
+/* LQM event data (iOS 27's __dispatchlqmChangedEvent drops anything under 0x250 bytes; the RSSI's valid flag is at +0, its value at +4) */
 struct apple80211_lqm_changed {
 	uint8_t rssi_known, unused_0[3];
 	int32_t rssi;
-	uint8_t unused_1[0x1d0];
+	uint8_t per_antenna_known, per_antenna[2], snr_known;
+	int16_t snr;
+	uint8_t noise_known, unused_1;
+	int16_t noise;
+	uint8_t busy_known, busy;               /* the channel, in % */
+	uint8_t unused_2[0x64 - 0x14];
+	/* all since the event before */
+	uint32_t tx_failed, tx_retries, tx_frames, rx_retries, rx_frames, beacons, beacons_due;
+	uint8_t beacons_known, firmware_tx_known, unused_3[2];
+	uint32_t firmware_tx_failed, firmware_tx_retries, firmware_tx_frames;
+	uint32_t tx_kbps, tx_fallback_kbps, rx_kbps, unused_4;
+	uint8_t load_known, unused_5;           /* what the access point says of itself (its BSS Load element) */
+	uint16_t load_stations;
+	uint32_t load_busy, load_admission;
+	uint8_t unused_6[0x18c - 0xac];
+	uint8_t busy_split_known, unused_7;
+	struct {
+		uint16_t ms;
+		uint8_t self, other, interference, unused;
+	} busy_split[3];                        /* in all; while the radio slept; while it was awake */
+	uint8_t unused_8[0x250 - 0x1a0];
 };
 
-/* the association-done event's data (IO80211 _dispatchAsyncAssocEvent reads +0x1c0, +0x1c4, +0x1c8) */
+/*
+ * The association-done event's data, as iOS 27's __dispatchAsyncAssocEvent reads it: ten records of 0x34 bytes about the access points
+ * tried (iOS 26: 0x2c, so what follows lay 0x50 lower), then the 802.11 reason at 0x210, the result at 0x214 and at 0x218 whether the
+ * result is in here (else it asks request 21, where 0xffff is "not over yet").
+ */
 struct apple80211_assoc_done {
-	uint8_t unused[0x1c0];
+	uint8_t unused[0x210];
 	uint32_t status, result, flags;
 };
 
@@ -245,10 +300,15 @@ _Static_assert(sizeof(struct apple80211_assoc_26) == 908 && offsetof(struct appl
     offsetof(struct apple80211_assoc_26, key) == 0x4c, "the association request as iOS 26 has it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as iOS 16.5 reads it");
-_Static_assert(sizeof(struct apple80211_lqm_changed) == 0x1d8 && offsetof(struct apple80211_lqm_changed, rssi) == 4,
-    "the LQM event as iOS 26 reads it");
-_Static_assert(sizeof(struct apple80211_assoc_done) == 0x1cc && offsetof(struct apple80211_assoc_done, result) == 0x1c4 &&
-    offsetof(struct apple80211_assoc_done, flags) == 0x1c8, "the association event as iOS 26 reads it");
+_Static_assert(sizeof(struct apple80211_lqm_changed) == 0x250 && offsetof(struct apple80211_lqm_changed, rssi) == 4 &&
+    offsetof(struct apple80211_lqm_changed, snr) == 0xc && offsetof(struct apple80211_lqm_changed, noise) == 0x10 &&
+    offsetof(struct apple80211_lqm_changed, busy) == 0x13 && offsetof(struct apple80211_lqm_changed, tx_failed) == 0x64 &&
+    offsetof(struct apple80211_lqm_changed, beacons_known) == 0x80 && offsetof(struct apple80211_lqm_changed, tx_kbps) == 0x90 &&
+    offsetof(struct apple80211_lqm_changed, load_known) == 0xa0 && offsetof(struct apple80211_lqm_changed, load_busy) == 0xa4 &&
+    offsetof(struct apple80211_lqm_changed, busy_split_known) == 0x18c && offsetof(struct apple80211_lqm_changed, busy_split) == 0x18e,
+    "the LQM event as iOS 27 reads it");
+_Static_assert(sizeof(struct apple80211_assoc_done) == 0x21c && offsetof(struct apple80211_assoc_done, result) == 0x214 &&
+    offsetof(struct apple80211_assoc_done, flags) == 0x218, "the association event as iOS 27 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
 _Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(struct apple80211_channels_info, number) == 0x32e &&
     offsetof(struct apple80211_channels_info, flags) == 0x12d0, "the channels' description as iOS 16.5 has it");
@@ -386,7 +446,7 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 /* ---- get ---------------------------------------------------------------------------------------------- */
 
 static void post(uint32_t code, const void *data, uint32_t length);
-static void post_lqm(int16_t rssi);
+static void post_lqm(const struct hakios_sta_bss *bss, const struct hakios_sta_link *link);
 
 static int
 get(struct apple80211req *request)
@@ -412,6 +472,27 @@ get(struct apple80211req *request)
 
 		return give(request, name, sizeof(name));
 	}
+	case 154:                               /* HT_CAPABILITY, VHT_CAPABILITY: { u32 version, the element } */
+	case 214: {
+		uint8_t record[32] = { 1 };
+
+		if (!has_capabilities) {
+			return ENOTSUP;
+		}
+		memcpy(record + 4, request->req_type == 154 ? has_ht : has_vht, request->req_type == 154 ? 28 : 14);
+		return give(request, record, request->req_type == 154 ? 32 : 20);
+	}
+	case 570: {                             /* HE_CAPABILITY: { u32 version, element's head, MAC at 8, PHY at 14, MCS at 26 } */
+		uint8_t record[40] = { 1, 0, 0, 0, 255, 26, 35 };
+
+		if (!has_capabilities) {
+			return ENOTSUP;
+		}
+		memcpy(record + 8, has_he_mac, 6);
+		memcpy(record + 14, has_he_phy, 11);
+		memcpy(record + 26, has_he_mcs, 8);
+		return give(request, record, sizeof(record));
+	}
 	case 12: {
 		/*
 		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 21 bytes are the
@@ -428,6 +509,9 @@ get(struct apple80211req *request)
 		}
 		if (lx_os_awdl_address()) {
 			bits[32 / 8] |= 1;
+		}
+		if (hakios_nan_offered()) {      /* Wi-Fi Aware */
+			bits[72 / 8] |= 1;
 		}
 		return give(request, bits, sizeof(bits));
 	}
@@ -450,9 +534,9 @@ get(struct apple80211req *request)
 		request->req_val = 1;
 		return 0;
 	case 51: {                              /* COUNTRY_CODE */
-		static const char cc[4] = HAKIOS_STA_COUNTRY;
+		char cc[4] = { 0 };       /* (as the access points around say, or the radio's own rules) */
 
-		return give(request, cc, sizeof(cc));
+		return hakios_sta_country(cc) ? give(request, cc, sizeof(cc)) : ENXIO;
 	}
 	case 55:                                /* GUARD_INTERVAL */
 		request->req_val = 1;
@@ -473,6 +557,37 @@ get(struct apple80211req *request)
 	case 87:                                /* BTCOEX_MODE */
 		request->req_val = 0;
 		return 0;
+	case 423: {                             /* COUNTRY_BAND_SUPPORT: the bands, 1: 2.4 GHz, 2: 5 GHz, 4: 6 GHz */
+		struct hakios_sta_channel channels[96];
+		unsigned count = hakios_sta_channels(channels, 96);
+
+		/* (Apple's driver says 3, and 7 where the radio has 6 GHz and the country allows it) */
+		request->req_val = 3;
+		for (unsigned i = 0; i < count; i++) {
+			if (channels[i].frequency >= 5945) {
+				request->req_val = 7;
+			}
+		}
+		return 0;
+	}
+	case 115: {                             /* POWER_DEBUG_INFO: three counts of records, then the records */
+		/*
+		 * Apple's driver answers this also while its radio reports nothing, with no records.
+		 * The Qualcomm radio has no reports in Broadcom's form, so that is always the answer.
+		 */
+		uint8_t *answer;
+
+		if (request->req_len < 16 || request->req_len > 4096) {
+			return EINVAL;
+		}
+		if ((answer = kalloc_data(request->req_len, Z_WAITOK | Z_ZERO)) == NULL) {
+			return ENOMEM;
+		}
+		answer[0] = 1;                  /* the version */
+		error = give(request, answer, request->req_len);
+		kfree_data(answer, request->req_len);
+		return error;
+	}
 	case 353: {                             /* 802.11ax/be state */
 		uint8_t zero[16] = { 0 };
 
@@ -572,9 +687,6 @@ get(struct apple80211req *request)
 	case 13:                                /* the state: APPLE80211_S_INIT 0, _SCAN 1, _AUTH 2, _ASSOC 3, _RUN 4 */
 		request->req_val = state->phase == HAKIOS_STA_JOINED ? 4 : state->phase == HAKIOS_STA_JOINING ? 2 :
 		    state->phase == HAKIOS_STA_SCANNING ? 1 : 0;
-		if (state->phase == HAKIOS_STA_JOINED) {
-			post_lqm(state->bss.rssi);
-		}
 		break;
 	case 8:                                 /* RATE (Mbit/s) */
 		if (state->phase != HAKIOS_STA_JOINED || !state->tx_mbps) {
@@ -629,7 +741,6 @@ get(struct apple80211req *request)
 			error = ENXIO;
 		} else {
 			error = give(request, &answer, sizeof(answer));
-			post_lqm(state->bss.rssi);
 		}
 		break;
 	}
@@ -643,12 +754,41 @@ get(struct apple80211req *request)
 		error = state->phase != HAKIOS_STA_JOINED || !state->bss.noise ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
+	case 346: {                             /* BEACON_INFO: its last beacon, the whole frame as it was on the air */
+		struct beacon_info {
+			uint32_t length;
+			uint8_t frame[2048], flag, unused[3];
+		} *answer;
+		const unsigned elements = MIN(state->bss.elements_length, sizeof(state->bss.elements));
+
+		_Static_assert(sizeof(struct beacon_info) == 0x808, "a beacon as iOS 27 has it");
+		if (state->phase != HAKIOS_STA_JOINED) {
+			error = ENXIO;
+		} else if ((answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
+			error = ENOMEM;
+		} else {
+			uint8_t *f = answer->frame;
+
+			f[0] = 0x80;                            /* a beacon, to everybody */
+			memset(f + 4, 0xff, 6);
+			memcpy(f + 10, state->bss.bssid, 6);
+			memcpy(f + 16, state->bss.bssid, 6);
+			f[32] = (uint8_t)state->bss.beacon_interval;    /* (the 8 bytes before are its clock, which is not kept) */
+			f[33] = (uint8_t)(state->bss.beacon_interval >> 8);
+			f[34] = (uint8_t)state->bss.capability;
+			f[35] = (uint8_t)(state->bss.capability >> 8);
+			memcpy(f + 36, state->bss.elements, elements);
+			answer->length = 36 + elements;
+			error = give(request, answer, sizeof(*answer));
+			kfree_data(answer, sizeof(*answer));
+		}
+		break;
+	}
 	case 103:                               /* all of it, as a scan's result */
 		if (state->phase != HAKIOS_STA_JOINED) {
 			error = ENXIO;
 		} else {
 			error = give_network(request, &state->bss);
-			post_lqm(state->bss.rssi);
 		}
 		break;
 	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
@@ -730,7 +870,7 @@ out:
 
 /* iOS 26's association request, into the fields of iOS 16.5's that set_join() reads */
 static int
-assoc_26(const struct apple80211req *request, struct apple80211_assoc *asked)
+assoc_26(const struct apple80211req *request, struct apple80211_assoc *asked, uint8_t *own)
 {
 	struct apple80211_assoc_26 *sent = kalloc_data(sizeof(*sent), Z_WAITOK | Z_ZERO);
 	int error;
@@ -750,10 +890,71 @@ assoc_26(const struct apple80211req *request, struct apple80211_assoc *asked)
 		asked->key_length = sent->key_length;
 		asked->key_cipher = sent->key_cipher;
 		memcpy(asked->key, sent->key, sizeof(asked->key));
+		/* iOS 27: the address for this network at 0x1fc, bit 3 at 0x1d4 says that there is one */
+		if (request->req_len == ASSOC_27_LENGTH) {
+			uint8_t flags = 0;
+
+			if (copyin(request->req_data + 0x1d4, &flags, 1) == 0 && (flags & 8)) {
+				(void)copyin(request->req_data + 0x1fc, own, 6);
+			}
+		}
 	}
 	memset_s(sent, sizeof(*sent), 0, sizeof(*sent));
 	kfree_data(sent, sizeof(*sent));
 	return error;
+}
+
+/*
+ * wifi try <invented password>: the next join's key against the one this password and the network's name make, so that reading the
+ * request and the key iOS makes can be proven without a real password. Once; nothing of the key is said, only whether it is the same.
+ */
+static uint8_t try_password[64];
+static unsigned try_length;
+
+int zeta_wifi_try(const char *password);
+int
+zeta_wifi_try(const char *password)
+{
+	size_t length = strlen(password);
+
+	if (length < 8 || length > 63) {
+		return EINVAL;
+	}
+	memcpy(try_password, password, length);
+	try_length = (unsigned)length;
+	return 0;
+}
+
+static void
+join_tried(const struct apple80211req *request, const struct apple80211_assoc *asked)
+{
+	uint8_t want[32], *sent;
+	unsigned length = try_length, most = MIN(request->req_len, 4096u), found = 0;
+
+	try_length = 0;
+	if (length == 0 || !hakios_sta_pmk(try_password, length, asked->ssid, asked->ssid_length, want) ||
+	    (sent = kalloc_data(most, Z_WAITOK | Z_ZERO)) == NULL) {
+		return;
+	}
+	hakios_log("wifi try: the key read from the request is %s\n", asked->key_length == 32 && memcmp(want, asked->key, 32) == 0 ?
+	    "THE SAME as the password's" : "NOT the password's");
+	if (copyin(request->req_data, sent, most) == 0) {
+		for (unsigned at = 0; at + length <= most; at++) {
+			if (at + 32 <= most && memcmp(sent + at, want, 32) == 0) {
+				hakios_log("wifi try: the password's key is at %#x of %#x\n", at, most);
+				found++;
+			}
+			if (memcmp(sent + at, try_password, length) == 0) {
+				hakios_log("wifi try: the password as typed is at %#x of %#x\n", at, most);
+				found++;
+			}
+		}
+		hakios_log("wifi try: found %u times; authentication %#x/%#x, a key of %u bytes of kind %u\n", found, asked->auth_lower,
+		    asked->auth_upper, asked->key_length, asked->key_cipher);
+	}
+	memset_s(sent, most, 0, most);
+	kfree_data(sent, most);
+	memset_s(want, sizeof(want), 0, sizeof(want));
 }
 
 static int
@@ -772,8 +973,8 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		error = ENOMEM;
 		goto out;
 	}
-	if (request->req_len == sizeof(struct apple80211_assoc_26)) {
-		error = assoc_26(request, asked);
+	if (request->req_len == sizeof(struct apple80211_assoc_26) || request->req_len == ASSOC_27_LENGTH) {
+		error = assoc_26(request, asked, what->own);
 	} else {
 		error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest));
 	}
@@ -788,6 +989,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		error = EINVAL;
 		goto out;
 	}
+	join_tried(request, asked);
 	what->ssid_length = (uint8_t)asked->ssid_length;
 	memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
@@ -838,6 +1040,16 @@ static int
 set(const struct apple80211req *request, char *said, size_t said_size)
 {
 	switch (request->req_type) {
+	case 503: {                             /* VIRTUAL_IF_STATE: { u32 up, u32 role, ... }: AWDL or Wi-Fi Aware begins or ends */
+		uint32_t state[5];
+
+		if (request->req_len < sizeof(state)) {
+			return EINVAL;
+		}
+		return copyin(request->req_data, state, sizeof(state));
+	}
+	case 94:                                /* VIRTUAL_IF_CREATE (AWDL's is there from the start) */
+		return hakios_nan_create((struct apple80211req *)(uintptr_t)request);
 	case 5:                                 /* POWERSAVE */
 		snprintf(said, said_size, " (powersave: %d)", request->req_val);
 		return hakios_sta_ask_powersave(request->req_val != 0);
@@ -885,21 +1097,21 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 				int32_t rssi = state->bss.rssi != 0 ? state->bss.rssi : -55;
 				struct apple80211_ssid_changed ssid = { .version = 1,
 					.ssid_length = MIN(state->bss.ssid_length, sizeof(ssid.ssid)) };
-				struct apple80211_bssid_changed bssid = { .version = 1 };
+				struct apple80211_bssid_changed bssid = { .reason = BSSID_REASON_JOIN };
 				struct apple80211_link_changed link = {
 					.down = 0,
 					.rssi = rssi,
 					.snr = signal_to_noise(state->bss.rssi, state->bss.noise),
 					.noise = (uint16_t)state->bss.noise,
 				};
-				struct apple80211_lqm_changed lqm = { .rssi_known = 1, .rssi = rssi };
 
 				memcpy(ssid.ssid, state->bss.ssid, ssid.ssid_length);
 				memcpy(bssid.bssid, state->bss.bssid, 6);
+				channel_fill(&bssid.channel, state->bss.frequency, 0);
 				post(EVENT_SSID_CHANGED, &ssid, sizeof(ssid));
 				post(EVENT_BSSID_CHANGED, &bssid, sizeof(bssid));
 				post(EVENT_LINK_CHANGED, &link, sizeof(link));
-				post(EVENT_LQM_CHANGED, &lqm, sizeof(lqm));
+				post_lqm(&state->bss, NULL);
 			}
 			kfree_data(state, sizeof(*state));
 		}
@@ -909,11 +1121,17 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	case 51:
 	case 87:
 	case 383:
+	case 470:                               /* DHCP_RENEWAL_DATA: a hint for the sleeping radio, which Apple's driver only notes */
 	case 471:
 	case 473:
+	case 479:                               /* POWER_PROFILE, FASTLANE_PROFILE_STATE, INTERFACE_SETTING: Apple's driver notes them */
+	case 480:
 	case 481:
+	case 482:
 	case 483:
 	case 485:
+	case 489:                               /* IPV4_PARAMS, IPV6_PARAMS: our addresses, for the radio to answer for us while the phone */
+	case 510:                               /* sleeps. Here the kernel stays awake and answers itself */
 	case 512:
 	case 539:
 	case 542:
@@ -923,6 +1141,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	case 547:
 	case 548:
 	case 572:
+	case 575:                               /* OS_ELIGIBILITY: whether a faster way of sending is allowed; this radio has none */
 	case 582:
 		return 0;
 	default:
@@ -971,22 +1190,76 @@ post(uint32_t code, const void *data, uint32_t length)
 }
 
 static void
-post_lqm(int16_t rssi)
+post_lqm(const struct hakios_sta_bss *bss, const struct hakios_sta_link *link)
 {
-	static clock_sec_t last_sec;
-	clock_sec_t sec = 0;
-	clock_usec_t usec = 0;
-	struct apple80211_lqm_changed lqm = { .rssi_known = 1, .rssi = rssi != 0 ? rssi : -55 };
+	const uint8_t *at = bss->elements, *end = at + MIN(bss->elements_length, sizeof(bss->elements));
+	struct apple80211_lqm_changed *lqm;
+	const int16_t rssi = link != NULL && link->rssi != 0 ? link->rssi : bss->rssi;
+	const int16_t noise = link != NULL && link->noise != 0 ? link->noise : bss->noise;
 
-	clock_get_system_microtime(&sec, &usec);
-	lck_mtx_lock(&apple80211_lock);
-	if (last_sec != 0 && sec == last_sec) {
-		lck_mtx_unlock(&apple80211_lock);
+	if (rssi == 0 || (lqm = kalloc_data(sizeof(*lqm), Z_WAITOK | Z_ZERO)) == NULL) {
 		return;
 	}
-	last_sec = sec;
-	lck_mtx_unlock(&apple80211_lock);
-	post(EVENT_LQM_CHANGED, &lqm, sizeof(lqm));
+	lqm->rssi_known = 1;
+	lqm->rssi = rssi;
+	if (noise != 0) {
+		lqm->noise_known = lqm->snr_known = 1;
+		lqm->noise = noise;
+		lqm->snr = signal_to_noise(rssi, noise);
+	}
+	for (; at + 2 <= end && at + 2 + at[1] <= end; at += 2 + at[1]) {
+		if (at[0] == 11 && at[1] >= 5) {
+			lqm->load_known = 1;
+			lqm->load_stations = (uint16_t)(at[2] | at[3] << 8);
+			lqm->load_busy = at[4];
+			lqm->load_admission = (uint32_t)(at[5] | at[6] << 8);
+			break;
+		}
+	}
+	if (link != NULL) {
+		if (link->busy_known) {
+			lqm->busy_known = lqm->busy_split_known = 1;
+			lqm->busy = link->busy;
+			lqm->busy_split[0].ms = link->channel_ms;
+			lqm->busy_split[0].self = link->busy_self;
+			lqm->busy_split[0].other = link->busy_other;
+			lqm->busy_split[2] = lqm->busy_split[0];        /* (the radio is awake while the kernel is) */
+		}
+		lqm->tx_failed = link->tx_failed;
+		lqm->tx_retries = link->tx_retries;
+		lqm->tx_frames = link->tx_frames;
+		lqm->rx_frames = link->rx_frames;                       /* (of retries received the radio says nothing) */
+		lqm->tx_kbps = link->tx_kbps;
+		lqm->rx_kbps = link->rx_kbps;
+		lqm->beacons_known = link->beacons_due != 0;
+		lqm->beacons = link->beacons;
+		lqm->beacons_due = link->beacons_due;
+	}
+	post(EVENT_LQM_CHANGED, lqm, sizeof(*lqm));
+	kfree_data(lqm, sizeof(*lqm));
+}
+
+/* The link has been measured (bsd/dev/hakios_sta.c calls this, on its thread, every few seconds while a network is joined). */
+void
+hakios_apple80211_measured(const struct hakios_sta_link *link)
+{
+	static unsigned said;
+	struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+
+	if (state == NULL) {
+		return;
+	}
+	hakios_sta_state(state);
+	if (state->phase == HAKIOS_STA_JOINED) {
+		if (said++ % 60 < 3) {
+			printf("apple80211: the link in %u ms: %d dBm, noise %d, channel busy %d%% (ours %u%%), sent %u, failed %u, again %u, "
+			    "received %u, beacons %u of %u, %u/%u kbit/s\n", link->interval_ms, link->rssi, link->noise, link->busy_known ?
+			    link->busy : -1, link->busy_self, link->tx_frames, link->tx_failed, link->tx_retries, link->rx_frames,
+			    link->beacons, link->beacons_due, link->tx_kbps, link->rx_kbps);
+		}
+		post_lqm(&state->bss, link);
+	}
+	kfree_data(state, sizeof(*state));
 }
 
 /* What the station side says has happened (bsd/dev/hakios_sta.c calls this, on its thread or the station's). */
@@ -1049,7 +1322,7 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 
 		struct apple80211_ssid_changed ssid = { .version = 1 };
-		struct apple80211_bssid_changed bssid = { .version = 1 };
+		struct apple80211_bssid_changed bssid = { .reason = status == 1 ? BSSID_REASON_JOIN : BSSID_REASON_LINK_DOWN };
 
 		if (state != NULL) {
 			hakios_sta_state(state);
@@ -1060,18 +1333,19 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 				ssid.ssid_length = MIN(state->bss.ssid_length, sizeof(ssid.ssid));
 				memcpy(ssid.ssid, state->bss.ssid, ssid.ssid_length);
 				memcpy(bssid.bssid, state->bss.bssid, 6);
+				channel_fill(&bssid.channel, state->bss.frequency, 0);
 			}
-			kfree_data(state, sizeof(*state));
 		} else if (status == 1) {
 			link.rssi = -55;
 		}
 		post(EVENT_SSID_CHANGED, &ssid, sizeof(ssid));
 		post(EVENT_BSSID_CHANGED, &bssid, sizeof(bssid));
 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
-		if (status == 1) {
-			struct apple80211_lqm_changed lqm = { .rssi_known = 1, .rssi = link.rssi };
-
-			post(EVENT_LQM_CHANGED, &lqm, sizeof(lqm));
+		if (state != NULL) {
+			if (status == 1) {
+				post_lqm(&state->bss, NULL);
+			}
+			kfree_data(state, sizeof(*state));
 		}
 		break;
 	}
@@ -1175,8 +1449,8 @@ hakios_apple80211_ioctl(u_long command, void *data, bool awdl)
 		error = is_set ? set(request, what, sizeof(what)) : get(request);
 		note(request, is_set, error);
 	}
-	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
+	/* (a request that is repeated for ever is said a few hundred times; a join and what became of it always) */
+	if (said < 800 || (is_set && request->req_type == 20) || request->req_type == 21) {
 		said++;
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==

@@ -374,7 +374,7 @@ void hakiospcie_wifi_quiesce(void) {
         wr(pins + 64 * 0x1000 + 4, rd(pins, 64 * 0x1000 + 4) & ~2u);
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    hakiospcie_tl("wifi-pcie: emergency endpoint reset; DMA pages retained; Android reboot required\n");
+    /* (silent: this runs just before the phone resets, maybe with interrupts off) */
 }
 
 /* ---- the firmware's own milestones, kept for the end of the run ---------------------------------- */

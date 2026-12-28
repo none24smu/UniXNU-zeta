@@ -53,10 +53,21 @@ bool hakios_net_attach(const struct hakios_net_link *link);
 void hakios_net_input(const uint8_t *frame, size_t length);
 /* Frames can pass now / can no longer pass. */
 void hakios_net_link_state(bool up);
+void hakios_net_address(const uint8_t *address);          /* another address for en0 */
 
 void hakios_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
 /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: hakios_apple80211.c */
 errno_t hakios_apple80211_ioctl(u_long command, void *data, bool awdl);
+/* Wi-Fi Aware: hakios.nan.c */
+struct apple80211req;
+struct ifnet_init_eparams;
+bool    hakios_nan_offered(void);              /* iOS may be told of it */
+int     hakios_nan_create(struct apple80211req *request);
+errno_t hakios_nan_ioctl(u_long command, void *data);
+bool    hakios_nan_is(ifnet_t ifp);
+void    hakios_nan_net_init(const struct ifnet_init_eparams *like);
+void    hakios_nan_sent(const void *message, unsigned length, int error);
+void    hakios_net_awdl_power(bool on);         /* the radio is on (or off), network or not */
 errno_t hakios_awdl_services(user_addr_t data, unsigned length);
 errno_t hakios_awdl_presence(user_addr_t data, unsigned length);
 bool HakiosAWDLRequested(void);

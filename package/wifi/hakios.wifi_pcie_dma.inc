@@ -484,6 +484,41 @@ static bool dma_map_allocation(unsigned allocation) {
 static bool dma_allocate(unsigned requested, bool coherent, vm_offset_t *memory, uint64_t *address) {
     return dma_allocate_at(requested, coherent, 0, memory, address);
 }
+/* The radio raises an interrupt by writing the number of an SPI to the GIC (stock lahaina-pcie.dtsi pcie0_msi: 0x17a10040, SPI
+ * 768..799 = INTID 800..831). The register is shown to the radio as a device's page (MAIR entry 2) in its address space, as the
+ * OnePlus 9 port does (drivers/board/wifi.c hakios_wifi_radio_msi). Vectors 0..27 are the copy engines' and the data path's, whose
+ * rings carry address and number themselves; 28..31 are MHI's event rings, sent by the PCI function's MSI capability. */
+#define WIFI_MSI_REGISTER 0x17a10040ull
+#define WIFI_MSI_INTID 800u
+#define WIFI_MSI_MHI 28u
+static uint64_t radio_msi_page;
+static uint64_t radio_msi_address(void) {
+    if (radio_msi_page) { return radio_msi_page + (WIFI_MSI_REGISTER & 4095); }
+    if (!dma_space.owned) { return 0; }
+    uint64_t iova = dma_space.next_iova ? dma_space.next_iova : WIFI_ALLOC_IOVA;
+    if (iova > WIFI_DATA_LIMIT - 2 * PAGE_SIZE) { return 0; }
+    lck_mtx_lock(&hakios_smmu_lock);
+    uint64_t *leaf = dma_leaf(iova);
+    bool ok = leaf && !leaf[(iova >> 12) & 511];
+    if (ok) {
+        leaf[(iova >> 12) & 511] = (WIFI_MSI_REGISTER & ~4095ull) | 3ull | (2ull << 2) | (1ull << 6) | (2ull << 8) |
+            (1ull << 10) | (1ull << 11) | (1ull << 53) | (1ull << 54);
+        dma_space.next_iova = iova + 2 * PAGE_SIZE;
+        dma_flush(dma_space.tables, WIFI_TABLE_SIZE);
+        ok = dma_tlb_sync();
+    }
+    lck_mtx_unlock(&hakios_smmu_lock);
+    if (!ok) { hakiospcie_tl("wifi-pcie: no place for the interrupt register in the radio's address space\n"); return 0; }
+    radio_msi_page = iova;
+    hakiospcie_tl("wifi-pcie: the radio raises its interrupts at %#llx\n", iova + (WIFI_MSI_REGISTER & 4095));
+    return iova + (WIFI_MSI_REGISTER & 4095);
+}
+bool hakios_wifi_radio_msi(unsigned long long *address, uint32_t *data, uint32_t *first_spi) {
+    *address = radio_msi_address();
+    *data = *first_spi = WIFI_MSI_INTID;
+    return *address != 0;
+}
+
 /* The radio cannot be given memory above its own reach.  On this board the
  * loader hands the kernel a window that starts at 0xf4000000, so the whole
  * first four gigabytes is a 192 MB strip; measure what is left of it before the

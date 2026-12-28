@@ -996,6 +996,11 @@ void
 hakiospcie_wifi_dump_fault(const char *why)
 {
 	if (rd(bar, 0x128) == 3) { hakiospcie_wifi_rddm_dump(); }
+	if ((rd(bar, 0x128) & 0x3fu) == 3u) {
+		static uint64_t crashes;
+		extern void centauri_wlan_crashed(const char *, uint64_t) __attribute__((weak_import));   /* bt/Centauri.cpp: wifid hears of it */
+		if (&centauri_wlan_crashed != NULL) { centauri_wlan_crashed("WLAN", ++crashes); }
+	}
 	scan_pool_text(why);
     if (!dma_space.owned) {
         return;

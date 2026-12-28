@@ -683,6 +683,13 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->reached = IEEE80211_STA_AUTHORIZED;
 	radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
 	radio->joined_at = lx_os_nanoseconds();
+	bzero(&radio->counts, sizeof(radio->counts));
+	bzero(&radio->counted, sizeof(radio->counted));
+	radio->counted.at = radio->joined_at;
+	radio->tx_kbps = radio->rx_rate = radio->cycles = 0;
+	radio->survey_time = 0;
+	radio->noise = 0;
+	radio->beacons_come = false;
 	radio->signal = target->signal;
 	radio->joined = true;
 	lx_os_net_link(1);
@@ -839,6 +846,53 @@ boundary_heard(void (*each)(const struct hakios_sta_bss *, void *), void *contex
 	}
 }
 
+/*
+ * The address the radio is known by (iOS draws one for each network, so that networks cannot follow a phone). The firmware is told
+ * of it when the station is made, so the station is made anew.
+ */
+static int
+boundary_readdress(const uint8_t *address)
+{
+	struct lx_radio *radio = the_radio;
+	struct ieee80211_vif *vif = radio != NULL ? radio->vif : NULL;
+	uint8_t before[ETH_ALEN];
+	int ret;
+
+	if (vif == NULL || !radio->registered) {
+		return (ENXIO);
+	}
+	if (memcmp(vif->addr, address, ETH_ALEN) == 0) {
+		return (0);
+	}
+	if ((address[0] & 1) || is_zero_ether_addr(address)) {
+		return (EINVAL);
+	}
+	if (radio->sta != NULL) {
+		station_leave(radio);
+	}
+	memcpy(before, vif->addr, ETH_ALEN);
+	mutex_lock(&radio->wiphy->mtx);
+	radio->ops->remove_interface(&radio->hw, vif);
+	memcpy(vif->addr, address, ETH_ALEN);
+	memcpy(vif->bss_conf.addr, address, ETH_ALEN);
+	ret = radio->ops->add_interface(&radio->hw, vif);
+	if (ret != 0) {
+		lx_tell("lx: THE STATION IS NOT MADE WITH THE NEW ADDRESS: %d\n", ret);
+		memcpy(vif->addr, before, ETH_ALEN);
+		memcpy(vif->bss_conf.addr, before, ETH_ALEN);
+		if (radio->ops->add_interface(&radio->hw, vif) != 0) {
+			lx_tell("lx: NOR WITH THE OLD ONE\n");
+			radio->vif = NULL;
+		}
+	}
+	mutex_unlock(&radio->wiphy->mtx);
+	if (ret == 0) {
+		lx_os_net_address(address);
+		printf("lx: the station has another address\n");
+	}
+	return (ret < 0 ? -ret : ret);
+}
+
 static int
 boundary_join(const struct hakios_sta_join *what)
 {
@@ -869,6 +923,139 @@ boundary_leave(void)
 	return (0);
 }
 
+/*
+ * What a rate means in kbit/s (IEEE 802.11-2020, 19.5, 21.5; 802.11ax-2021, 27.5): the subcarriers that carry data, the bits on
+ * each for the modulation and coding (in twelfths), the streams, and how long a symbol takes with its guard interval.
+ */
+static uint32_t
+rate_kbps(unsigned kind, unsigned width, unsigned guard, unsigned streams, unsigned index)
+{
+	static const uint8_t twelfths[] = { 6, 12, 18, 24, 36, 48, 54, 60, 72, 80, 90, 100 };
+	static const uint16_t carriers[2][4] = { { 52, 108, 234, 468 }, { 234, 468, 980, 1960 } };
+	const unsigned wide = width == RATE_INFO_BW_40 ? 1 : width == RATE_INFO_BW_80 ? 2 : width == RATE_INFO_BW_160 ? 3 : 0;
+	const bool he = kind == RX_ENC_HE;
+	const unsigned symbol = he ? guard == NL80211_RATE_INFO_HE_GI_0_8 ? 13600 : guard == NL80211_RATE_INFO_HE_GI_1_6 ? 14400 : 16000 :
+	    guard ? 3600 : 4000;		/* ns */
+
+	if (kind == RX_ENC_HT) {
+		streams = index / 8 + 1;
+		index %= 8;
+	}
+	if (index >= sizeof(twelfths) || streams == 0 || streams > 8) {
+		return (0);
+	}
+	return ((uint32_t)((uint64_t)carriers[he][wide] * twelfths[index] * streams * 1000000 / 12 / symbol));
+}
+
+/*
+ * How the link has done since the last time, for what iOS decides by it (is the network worth keeping, is it worth using). The
+ * radio is asked, so this is for the station's thread, on which the access point's record cannot go away meanwhile.
+ */
+extern int ath11k_zeta_channel_time(struct ieee80211_hw *hw, uint32_t *cycles, uint32_t *busy, int *noise);
+
+static int
+boundary_measure(struct hakios_sta_link *link)
+{
+	struct lx_radio *radio = the_radio;
+	struct survey_info survey = { 0 };
+	struct station_info station = { 0 };
+	struct lx_counts now, was;
+	const struct rate_info *rate = &station.txrate;
+	const struct linuxkpi_ieee80211_channel *channel;
+	int index = 0, noise = 0;
+	uint32_t received, cycles = 0, busy_cycles = 0;
+
+	if (radio == NULL || !radio->joined || radio->sta == NULL || radio->channel == NULL || radio->scan == 1 || radio->awdl != NULL) {
+		return (EBUSY);
+	}
+	bzero(link, sizeof(*link));
+	channel = radio->channel->def.chan;
+	/* (the driver numbers the channels through all bands) */
+	for (unsigned band = 0; band < channel->band; band++) {
+		index += radio->wiphy->bands[band] != NULL ? radio->wiphy->bands[band]->n_channels : 0;
+	}
+	index += (int)(channel - radio->wiphy->bands[channel->band]->channels);
+	if (radio->ops->get_survey != NULL && radio->ops->get_survey(&radio->hw, index, &survey) != 0) {
+		survey.filled = 0;
+	}
+	if (radio->ops->sta_statistics != NULL) {
+		radio->ops->sta_statistics(&radio->hw, radio->vif, radio->sta, &station);
+	}
+
+	if ((survey.filled & SURVEY_INFO_NOISE_DBM) && (int32_t)survey.noise < -40 && (int32_t)survey.noise > -128) {
+		radio->noise = (int16_t)(int32_t)survey.noise;
+	}
+	if (station.filled & BIT_ULL(NL80211_STA_INFO_TX_BITRATE)) {
+		radio->tx_kbps = rate->flags & RATE_INFO_FLAGS_HE_MCS ? rate_kbps(RX_ENC_HE, rate->bw, rate->he_gi, rate->nss, rate->mcs) :
+		    rate->flags & RATE_INFO_FLAGS_VHT_MCS ? rate_kbps(RX_ENC_VHT, rate->bw, rate->flags & RATE_INFO_FLAGS_SHORT_GI, rate->nss,
+		    rate->mcs) : rate->flags & RATE_INFO_FLAGS_MCS ? rate_kbps(RX_ENC_HT, rate->bw, rate->flags & RATE_INFO_FLAGS_SHORT_GI, 1,
+		    rate->mcs) : rate->legacy * 100u;
+	}
+	if ((station.filled & BIT_ULL(NL80211_STA_INFO_SIGNAL)) && station.signal < 0) {
+		radio->signal = station.signal;
+	}
+
+	now = radio->counts;
+	now.at = lx_os_nanoseconds();
+	was = radio->counted;
+	/* (a time that stands still is what the last scan left there: this firmware does not answer the survey's own question) */
+	if ((survey.filled & (SURVEY_INFO_TIME | SURVEY_INFO_TIME_BUSY)) == (SURVEY_INFO_TIME | SURVEY_INFO_TIME_BUSY) &&
+	    survey.time != radio->survey_time) {
+		radio->survey_time = survey.time;
+		now.time = survey.time;
+		now.busy = survey.time_busy;
+		now.busy_self = survey.time_rx + survey.time_tx;	/* (the driver's time_rx is that of our own network) */
+	} else if (ath11k_zeta_channel_time(&radio->hw, &cycles, &busy_cycles, &noise) == 0) {
+		/* cycles, which go round: counted on from the last ones; what was ours in them by the frames' length in microseconds */
+		const uint32_t passed = cycles - radio->cycles, used = busy_cycles - radio->busy_cycles;
+		const uint64_t ours = station.rx_duration + station.tx_duration;
+		const uint64_t microseconds = (now.at - was.at) / 1000;
+
+		if (radio->cycles != 0 && passed != 0 && used <= passed && microseconds != 0) {
+			now.time = was.time + passed;
+			now.busy = was.busy + used;
+			now.busy_self = was.busy_self + (ours >= radio->airtime ? (ours - radio->airtime) * passed / microseconds : 0);
+		}
+		radio->cycles = cycles;
+		radio->busy_cycles = busy_cycles;
+		radio->airtime = ours;
+	}
+	radio->counted = now;
+
+	link->interval_ms = (uint32_t)((now.at - was.at) / 1000000);
+	link->rssi = radio->signal;
+	link->noise = radio->noise;
+	if (now.time > was.time && (was.time != 0 || cycles != 0) && now.busy >= was.busy && now.busy_self >= was.busy_self) {
+		const uint64_t time = now.time - was.time, busy = MIN(now.busy - was.busy, time), self = MIN(now.busy_self - was.busy_self, busy);
+
+		link->busy_known = true;
+		link->channel_ms = (uint16_t)MIN(link->interval_ms, 0xffff);
+		link->busy = (uint8_t)(busy * 100 / time);
+		link->busy_self = (uint8_t)(self * 100 / time);
+		link->busy_other = link->busy - link->busy_self;
+	}
+	link->tx_frames = now.tx - was.tx;
+	link->tx_failed = now.tx_failed - was.tx_failed;
+	link->tx_retries = now.tx_retries - was.tx_retries;
+	link->rx_frames = now.rx - was.rx;
+	link->tx_kbps = radio->tx_kbps;
+	received = radio->rx_rate;
+	if (received != 0) {
+		const struct ieee80211_supported_band *band = radio->wiphy->bands[channel->band];
+
+		link->rx_kbps = received >> 24 != RX_ENC_LEGACY ? rate_kbps(received >> 24, received >> 20 & 15, received >> 16 & 15,
+		    received >> 8 & 255, received & 255) : (int)(received & 255) < band->n_bitrates ?
+		    band->bitrates[received & 255].bitrate * 100u : 0;
+	}
+	link->beacons = now.beacons - was.beacons;
+	radio->beacons_come = radio->beacons_come || link->beacons != 0;
+	if (radio->beacons_come && radio->target.interval != 0) {
+		link->beacons_due = MAX(link->beacons, (uint32_t)(((uint64_t)link->interval_ms * 1000 + radio->target.interval * 512u) /
+		    (radio->target.interval * 1024u)));
+	}
+	return (0);
+}
+
 /* (on any thread: nothing here but reading) */
 static void
 boundary_state(struct hakios_sta_state *state)
@@ -890,6 +1077,8 @@ boundary_state(struct hakios_sta_state *state)
 		state->bss.frequency = radio->channel != NULL && radio->channel->def.chan != NULL ?
 		    radio->channel->def.chan->center_freq : radio->target.frequency;
 		state->bss.rssi = radio->joined ? radio->signal : radio->target.signal;
+		state->bss.noise = radio->joined ? radio->noise : 0;
+		state->tx_mbps = radio->joined ? radio->tx_kbps / 1000 : 0;
 		state->bss.beacon_interval = radio->target.interval;
 		state->bss.capability = radio->target.capability;
 		state->bss.elements_length = (uint16_t)radio->target.elements_length;
@@ -918,14 +1107,66 @@ boundary_channels(struct hakios_sta_channel *channels, unsigned most)
 	return (count);
 }
 
+static void
+boundary_pmk(const uint8_t *password, unsigned length, const uint8_t *name, unsigned name_length, uint8_t *key)
+{
+	lx_wpa_pmk(password, length, name, name_length, key);
+}
+
+/*
+ * The country the radio is in, two letters and a 0: the one most access points heard in the last scan say they are in (the
+ * country element, 7, which is what an iPhone goes by too), else that of the radio's own rules.
+ */
+static void
+boundary_country(char *country)
+{
+	struct lx_radio *radio = the_radio;
+	unsigned best = 0;
+
+	bzero(country, 4);
+	if (radio == NULL) {
+		return;
+	}
+	lx_os_lock();
+	if (radio->regd != NULL) {
+		country[0] = radio->regd->alpha2[0];
+		country[1] = radio->regd->alpha2[1];
+	}
+	for (unsigned i = 0; i < radio->heard_count; i++) {
+		const uint8_t *says = element(radio->heard[i].elements, radio->heard[i].elements_length, 7);
+		unsigned count = 0;
+
+		if (says == NULL || says[1] < 3 || says[2] < 'A' || says[2] > 'Z' || says[3] < 'A' || says[3] > 'Z') {
+			continue;
+		}
+		for (unsigned j = 0; j < radio->heard_count; j++) {
+			const uint8_t *other = element(radio->heard[j].elements, radio->heard[j].elements_length, 7);
+
+			count += other != NULL && other[1] >= 3 && other[2] == says[2] && other[3] == says[3];
+		}
+		if (count > best) {
+			best = count;
+			country[0] = (char)says[2];
+			country[1] = (char)says[3];
+		}
+	}
+	lx_os_unlock();
+}
+
 static struct hakios_sta_ops boundary = {
+	.pmk = boundary_pmk,
 	.power = boundary_power,
 	.scan = boundary_scan,
 	.heard = boundary_heard,
 	.join = boundary_join,
+	.readdress = boundary_readdress,
 	.leave = boundary_leave,
 	.state = boundary_state,
+	.measure = boundary_measure,
 	.channels = boundary_channels,
+	.country = boundary_country,
+	.awdl_listen = boundary_awdl_listen,
+	.nan = boundary_nan,
 };
 
 /*

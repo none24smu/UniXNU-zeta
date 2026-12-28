@@ -72,6 +72,8 @@ extern uint64_t kvtophys(vm_offset_t va);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern lck_mtx_t hakios_smmu_lock;
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern uint64_t gic_v3_spi_count(uint32_t intid);
 static void dma_restore(void);
 static bool rddm_vec_prepare(void);
 static void driver_quiesce(void);

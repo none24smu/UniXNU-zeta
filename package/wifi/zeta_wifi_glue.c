@@ -205,7 +205,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 
 #define ZETA_GICD      0x17a00000ull   /* SM8350 GIC-600 distributor (DT interrupt-controller@17a00000) */
 #define ZETA_GICD_SIZE 0x10000u
-#define ZETA_SPI_SLOTS 32
+#define ZETA_SPI_SLOTS 40
 static volatile uint32_t *zeta_gicd;
 static struct zeta_spi {
 	uint32_t intid;

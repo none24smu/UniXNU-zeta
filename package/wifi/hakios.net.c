@@ -42,12 +42,15 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
+extern void thread_set_thread_name(thread_t thread, const char *name);
 extern int hakios_log(const char *format, ...) __printflike(1, 2);
 #undef printf
 #define printf hakios_log
 #include "hakios_awdl_services.h"
 
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/HakiosWLAN.cpp */
+
+extern bool zeta_bench_transmit(mbuf_t packet, size_t length) __attribute__((weak_import));   /* zeta_wifi_bench.c, tests only */
 
 static LCK_GRP_DECLARE(net_lck_grp, "hakios-net");
 static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
@@ -59,6 +62,7 @@ static uint8_t awdl_address[ETHER_ADDR_LEN];
 
 static mbuf_tag_id_t awdl_tag;
 static uint64_t awdl_link_since;
+static bool awdl_up;            /* the radio is on: AWDL needs no network joined */
 
 /* Apple80211 request 120 describes one atomic update of local service TLVs.
  * Peer-specific queries and fragmented responses require separate handling. */
@@ -156,7 +160,7 @@ lx_os_awdl_seen(const unsigned char *mac, int rssi, unsigned long long until_ns)
 			slot = node;
 		}
 	}
-	if (slot && net_link_up && services.length) {
+	if (slot && awdl_up && services.length) {
 		memcpy(slot->mac, mac, ETHER_ADDR_LEN);
 		slot->rssi = rssi;
 		slot->expires = expires;
@@ -206,7 +210,7 @@ bool
 HakiosAWDLRequested(void)
 {
 	lck_mtx_lock(&net_tx_lock);
-	bool active = net_link_up && services.length;
+	bool active = awdl_up && services.length;
 	lck_mtx_unlock(&net_tx_lock);
 	return active;
 }
@@ -278,6 +282,7 @@ hakios_awdl_services(user_addr_t data, unsigned length)
 		return ENOMEM;
 	}
 	uint8_t *tlvs = (uint8_t *)(next + 1);
+	bool purge_queue = false;
 	if (header.length) {
 		error = copyin(data + sizeof(header), tlvs, header.length);
 	}
@@ -291,14 +296,24 @@ hakios_awdl_services(user_addr_t data, unsigned length)
 			    next->wire, sizeof(next->wire), &next->wire_length);
 		}
 		if (!error) {
+			bool was_active = services.length != 0, now_active;
+
 			services = *next;
-			if (!services.length) {
+			now_active = services.length != 0;
+			purge_queue = was_active != now_active;
+			if (!was_active && now_active) {
+				__atomic_store_n(&awdl_link_since, lx_os_nanoseconds(), __ATOMIC_RELEASE);
+			}
+			if (!now_active) {
 				awdl_clear_nodes();
 			}
 		}
 		lck_mtx_unlock(&net_tx_lock);
 	}
 	kfree_data(next, size);
+	if (purge_queue && awdl_ifp) {
+		ifnet_purge(awdl_ifp);
+	}
 	if (!error && !header.remove && header.length) {
 		hakios_sta_awdl_wake();
 	} else if (!error && header.remove) {
@@ -353,7 +368,7 @@ awdl_enqueue(ifnet_t ifp, mbuf_t packet)
 	void *tag;
 	uint64_t now = lx_os_nanoseconds();
 	errno_t error = ENETDOWN;
-	if (__atomic_load_n(&net_link_up, __ATOMIC_ACQUIRE)) {
+	if (__atomic_load_n(&awdl_up, __ATOMIC_ACQUIRE)) {
 		error = mbuf_tag_allocate(packet, awdl_tag, 1, sizeof(uint64_t), MBUF_DONTWAIT, &tag);
 		if (!error) {
 			memcpy(tag, &now, sizeof(now));
@@ -378,7 +393,7 @@ lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity)
 {
 	ifnet_t ifp = awdl_ifp;
 	mbuf_t packet = NULL;
-	if (!ifp || !__atomic_load_n(&net_link_up, __ATOMIC_ACQUIRE)) {
+	if (!ifp || !__atomic_load_n(&awdl_up, __ATOMIC_ACQUIRE)) {
 		return 0;
 	}
 	/* Bound work on stale frames inside the availability window. */
@@ -390,7 +405,7 @@ lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity)
 		    !mbuf_tag_find(packet, awdl_tag, 1, &size, &tag) && size == sizeof(queued)) {
 			memcpy(&queued, tag, sizeof(queued));
 			/* A concurrent enqueue can finish after the link-down purge. */
-			if (__atomic_load_n(&net_link_up, __ATOMIC_ACQUIRE) &&
+			if (__atomic_load_n(&awdl_up, __ATOMIC_ACQUIRE) &&
 			    queued >= __atomic_load_n(&awdl_link_since, __ATOMIC_ACQUIRE) &&
 			    lx_os_nanoseconds() - queued < 2 * NSEC_PER_SEC &&
 			    !mbuf_copydata(packet, 0, length, frame) && frame[12] == 0x86 && frame[13] == 0xdd) {
@@ -404,6 +419,13 @@ lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity)
 		mbuf_freem(packet);
 	}
 	return 0;
+}
+
+/* The length without the queue's lock: it is asked for again before the next dwell. */
+bool
+lx_os_awdl_pending(void)
+{
+	return awdl_ifp && !IFCQ_IS_EMPTY(awdl_ifp->if_snd);
 }
 
 /* What has gone through: said once a minute while anything moves. */
@@ -496,7 +518,7 @@ net_output(ifnet_t ifp, mbuf_t packet)
 		trace_packet(packet, length);
 		lck_mtx_lock(&net_tx_lock);
 		if (net_link_up) {
-			sent = net_link->transmit(packet, length);
+			sent = (zeta_bench_transmit && zeta_bench_transmit(packet, length)) || net_link->transmit(packet, length);
 		}
 		lck_mtx_unlock(&net_tx_lock);
 	}
@@ -617,7 +639,8 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		break;                          /* the link hands us everything anyway */
 	default:
 		/* what iOS's Wi-Fi side asks of a radio's interface: bsd/dev/hakios_apple80211.c */
-		error = net_link->wireless ? hakios_apple80211_ioctl(command, data, ifp != net_ifp) : EOPNOTSUPP;
+		error = !net_link->wireless ? EOPNOTSUPP : hakios_nan_is(ifp) ? hakios_nan_ioctl(command, data) :
+		    hakios_apple80211_ioctl(command, data, ifp != net_ifp);
 		break;
 	}
 	return error;
@@ -643,6 +666,14 @@ net_link_event(ifnet_t ifp, uint32_t code)
 }
 
 void
+hakios_net_address(const uint8_t *address)
+{
+	if (net_ifp != NULL) {
+		ifnet_set_lladdr(net_ifp, address, ETHER_ADDR_LEN);
+	}
+}
+
+void
 hakios_net_link_state(bool up)
 {
 	bool changed;
@@ -653,27 +684,48 @@ hakios_net_link_state(bool up)
 		return;
 	}
 	changed = (up != net_link_up);
-	if (changed && up && awdl_ifp) {
-		__atomic_store_n(&awdl_link_since, lx_os_nanoseconds(), __ATOMIC_RELEASE);
-	}
-	if (!up && awdl_ifp) {
-		awdl_clear_nodes();
-	}
 	__atomic_store_n(&net_link_up, up, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&net_tx_lock);
-	if (!up && awdl_ifp) {
-		ifnet_purge(awdl_ifp);
-	}
 	if (!changed) {
 		return;
 	}
 	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
-	if (awdl_ifp) {
-		if (!up) {
-			lx_os_awdl_sync(0);
-		}
-		net_link_event(awdl_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+}
+
+/*
+ * awdl0's link: there while the radio is on. Its frames go between devices, not through an access point, so it does not wait for
+ * en0 to have joined a network (sharing with AirDrop works on an iPhone that is on none).
+ */
+void
+hakios_net_awdl_power(bool on)
+{
+	bool changed;
+
+	if (awdl_ifp == NULL) {
+		return;
+	}
+	lck_mtx_lock(&net_tx_lock);
+	changed = on != awdl_up;
+	if (changed && on) {
+		__atomic_store_n(&awdl_link_since, lx_os_nanoseconds(), __ATOMIC_RELEASE);
+	}
+	__atomic_store_n(&awdl_up, on, __ATOMIC_RELEASE);
+	if (!on) {
+		awdl_clear_nodes();
+	}
+	lck_mtx_unlock(&net_tx_lock);
+	if (!changed) {
+		return;
+	}
+	printf("net: awdl0 is %s\n", on ? "up" : "down");
+	if (!on) {
+		ifnet_purge(awdl_ifp);
+		lx_os_awdl_sync(0);
+	}
+	net_link_event(awdl_ifp, on ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+	if (on) {
+		hakios_sta_awdl_wake();
 	}
 }
 
@@ -813,7 +865,7 @@ hakios_net_attach(const struct hakios_net_link *link)
 	}
 	ifnet_set_capabilities_enabled(ifp, 0, -1);
 	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
-	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
+	ifnet_set_baudrate(ifp, link->wireless ? 1000ULL * 1000 * 1000 : 100ULL * 1000 * 1000);
 	ifnet_set_mtu(ifp, ETHERMTU);
 	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
 	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
@@ -835,7 +887,9 @@ hakios_net_attach(const struct hakios_net_link *link)
 		/* (a radio's address is the phone's own: not for the log; and iOS's Wi-Fi side finds the interface by a service) */
 		printf("net: en0 attached on %s (a radio), link %s\n", link->name, net_link_up ? "up" : "down");
 		HakiosWLANStart("en0", address);
-		if (link->transmit && hakios_wifi_option("wifi_station") && hakios_wifi_option("wifi_awdl") == 1) {
+		if (link->transmit) {
+			/* (AirDrop's link is part of the phone, not something to switch on) */
+			hakios_nan_net_init(&init);
 			awdl_attach(&init);
 		}
 	} else {
@@ -843,6 +897,7 @@ hakios_net_attach(const struct hakios_net_link *link)
 		    address[1], address[2], address[3], address[4], address[5], net_link_up ? "up" : "down");
 	}
 	if (kernel_thread_start(net_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "net-link");
 		thread_deallocate(thread);
 	}
 	return true;

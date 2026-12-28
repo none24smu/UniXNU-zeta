@@ -35,6 +35,8 @@
 #include <lx_os.h>
 #include "lx.h"
 #include "lx_wpa.h"
+#include "nw_awdl_proto.h"
+#include "lx_awdl_pace.h"
 
 int linuxkpi_debug_80211;			/* (which of the headers' own remarks are printed: none) */
 
@@ -129,6 +131,25 @@ struct lx_radio {
 	int last_error;
 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
 	unsigned long long joined_at;		/* nanoseconds */
+
+	/* what boundary_measure() goes by: counted up by whoever sends and receives, each number by one side only */
+	struct lx_counts {
+		uint32_t tx, tx_failed, tx_retries, rx, beacons;
+		uint64_t time, busy, busy_self;	/* the channel's, as the firmware counts them (ms) */
+		unsigned long long at;		/* nanoseconds */
+	} counts, counted;			/* now, and at the last measurement */
+	uint32_t rx_rate;			/* of the last data frame: encoding, width, guard interval, streams, index; a byte (4 bits) each */
+	uint32_t tx_kbps;
+	int16_t noise;				/* dBm, on the channel joined; 0: not known */
+	uint32_t cycles, busy_cycles;		/* the firmware's counters as last read */
+	uint64_t survey_time;
+	uint64_t airtime;			/* microseconds of frames between us and the access point */
+	bool beacons_come;			/* the firmware lets the access point's beacons through */
+
+	/* AWDL (lx_awdl.inc) */
+	struct lx_awdl *awdl;			/* the window open right now on another channel, or NULL */
+	struct nw_awdl_proto *awdl_proto;	/* who is around, and the time all keep */
+	struct lx_awdl_pace awdl_pace;
 };
 
 static struct lx_radio *the_radio;
@@ -182,6 +203,32 @@ linuxkpi_80211_wiphy_register(struct wiphy *wiphy)
 	return (0);
 }
 
+/* What the radio can do, as the elements 802.11 frames carry (45, 191 and 255/35), for the requests that ask for them. */
+static void
+tell_capabilities(const struct ieee80211_supported_band *band)
+{
+	uint8_t ht[28] = { 45, 26 }, vht[14] = { 191, 12 }, he_mac[6] = { 0 }, he_phy[11] = { 0 }, he_mcs[8] = { 0 };
+
+	if (band == NULL) {
+		return;
+	}
+	memcpy(ht + 2, &band->ht_cap.cap, 2);
+	ht[4] = (uint8_t)(band->ht_cap.ampdu_factor | band->ht_cap.ampdu_density << 2);
+	memcpy(ht + 5, &band->ht_cap.mcs, 16);
+	memcpy(vht + 2, &band->vht_cap.cap, 4);
+	memcpy(vht + 6, &band->vht_cap.vht_mcs, 8);
+	for (int i = 0; i < band->n_iftype_data; i++) {
+		const struct ieee80211_sband_iftype_data *data = &band->iftype_data[i];
+
+		if ((data->types_mask & BIT(NL80211_IFTYPE_STATION)) && data->he_cap.has_he) {
+			memcpy(he_mac, data->he_cap.he_cap_elem.mac_cap_info, sizeof(he_mac));
+			memcpy(he_phy, data->he_cap.he_cap_elem.phy_cap_info, sizeof(he_phy));
+			memcpy(he_mcs, &data->he_cap.he_mcs_nss_supp, sizeof(he_mcs));
+		}
+	}
+	lx_os_capabilities(ht, vht, he_mac, he_phy, he_mcs);
+}
+
 /* ieee80211_register_hw(): the driver has described its radio, and from here on may be asked for things. */
 int
 linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
@@ -198,6 +245,7 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 	printf("lx: the driver registers a radio: channels:%s (0: 2.4 GHz, 1: 5 GHz, 3: 6 GHz); %s; up to %d names and %u "
 	    "bytes of extras in a scan\n", bands, is_zero_ether_addr(hw->wiphy->perm_addr) ? "IT HAS NO ADDRESS" :
 	    "it has an address", hw->wiphy->max_scan_ssids, hw->wiphy->max_scan_ie_len);
+	tell_capabilities(hw->wiphy->bands[NL80211_BAND_5GHZ]);
 	radio->registered = true;
 	the_radio = radio;
 	return (0);
@@ -492,6 +540,18 @@ linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)
 void
 linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_status *status)
 {
+	struct lx_radio *radio = radio_of(hw);
+
+	/* the handshake's messages are the first data frames of a connection: whether they arrive says whether data does */
+	if (radio != NULL && radio->sta != NULL && !radio->joined && status->info != NULL) {
+		lx_tell("lx: a frame of ours was %s\n", status->info->flags & IEEE80211_TX_STAT_ACK ? "ACKNOWLEDGED by the access point" :
+		    "NOT ACKNOWLEDGED");
+	}
+	if (radio != NULL && radio->joined && status->info != NULL) {
+		radio->counts.tx++;
+		radio->counts.tx_failed += !(status->info->flags & IEEE80211_TX_STAT_ACK);
+		radio->counts.tx_retries += status->n_rates != 0 && status->rates[0].try_count > 1 ? status->rates[0].try_count - 1 : 0;
+	}
 	if (status->skb != NULL) {
 		dev_kfree_skb_any(status->skb);
 	}
@@ -500,6 +560,11 @@ linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_st
 void
 linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int status)
 {
+	struct lx_radio *radio = radio_of(hw);
+
+	if (radio != NULL && radio->sta != NULL && !radio->joined) {
+		lx_tell("lx: A FRAME OF OURS IS DROPPED BY THE DRIVER (%d), the radio did not send it\n", status);
+	}
 	dev_kfree_skb_any(skb);
 }
 
@@ -608,6 +673,7 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 	}
 	if (radio->sta != NULL && memcmp(radio->target.address, frame + 16, ETH_ALEN) == 0) {
 		radio->signal = (int8_t)signal;
+		radio->counts.beacons += frame[0] == 0x80;
 	}
 	if (signal > network->signal) {
 		network->signal = (int8_t)signal;
@@ -908,6 +974,10 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 	}
 }
 
+static void boundary_country(char *country);
+#include "lx_awdl.inc"
+#include "lx_nan.inc"
+
 /*
  * A frame the radio has received, with the driver's description behind it (where, how strong,
  * and in which form: an Ethernet frame, or 802.11 as it was on the air).
@@ -920,7 +990,16 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 	const struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
 
 	radio->frames++;
-	if (status->flag & RX_FLAG_8023) {
+	if (radio->joined && ((status->flag & RX_FLAG_8023) || (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x08))) {
+		radio->counts.rx++;
+		radio->rx_rate = (uint32_t)status->encoding << 24 | (uint32_t)status->bw << 20 |
+		    (uint32_t)(status->encoding == RX_ENC_HE ? status->he_gi : (status->enc_flags & RX_ENC_FLAG_SHORT_GI) != 0) << 16 |
+		    (uint32_t)status->nss << 8 | status->rate_idx;
+	}
+	if (radio->awdl != NULL && !(status->flag & RX_FLAG_FAILED_FCS_CRC) && awdl_receive(radio, skb->data, skb->len, status->freq,
+	    status->signal, (status->flag & RX_FLAG_8023) != 0)) {
+		;					/* (AWDL's data) */
+	} else if (status->flag & RX_FLAG_8023) {
 		ethernet_received(radio, skb);
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
 		heard(radio, skb->data, skb->len, status->freq, status->signal);
@@ -1005,6 +1084,8 @@ station_down(struct lx_radio *radio)
 	mutex_unlock(&hw->wiphy->mtx);
 	kfree(radio->vif_memory);
 	radio->vif_memory = NULL;
+	kfree(radio->awdl_proto);
+	radio->awdl_proto = NULL;
 	printf("lx: the interface is removed and the radio stopped\n");
 }
 

@@ -266,7 +266,8 @@ static bool mhi_events(void) {
             }
             mhi.events++;
             if (type == 0x20) {
-                if (value == 2) { mhi.m0_seen = true; mhi.m0_events++; }
+                if (value == 2) { mhi.m0_seen = true; mhi.m0_events++; radio_woke(); }
+                else if (value == 3) { radio_wants_sleep(); }
                 else if (value == 0xff) {
                     /* HAKIOS: the radio reports 0xff here right after it is handed its
                      * memory. Nobody made it say that on 15 November, so keep reading

@@ -132,8 +132,6 @@ extern void native_ufs_progress_text(char *, size_t);
 extern unsigned int vm_page_free_count;
 extern unsigned int vm_page_active_count,vm_page_inactive_count,vm_page_wire_count,vm_page_speculative_count;
 extern uint64_t max_mem;
-extern volatile uint32_t native_ram_block_sparse __attribute__((weak_import));
-extern volatile uint64_t native_ram_block_bytes,native_ram_block_resident_bytes __attribute__((weak_import));
 extern unsigned int vm_page_free_min,vm_page_free_reserved,vm_page_free_target;
 extern void boot_progress_exit_fault(int,unsigned,char *,unsigned long) __attribute__((weak_import));
 extern void boot_progress_exit_reason(int,unsigned,char *,unsigned long) __attribute__((weak_import));
@@ -498,11 +496,6 @@ static void draw(unsigned now) {
   snprintf(b,sizeof(b),"MEM totalMiB=%llu free4K=%u active=%u inactive=%u wired=%u speculative=%u",
     max_mem>>20,vm_page_free_count,vm_page_active_count,vm_page_inactive_count,
     vm_page_wire_count,vm_page_speculative_count);line(35,b,0xffffff00);
-  if(&native_ram_block_sparse){
-    snprintf(b,sizeof(b),"RAMDISK sparse=%u capacityMiB=%llu residentKiB=%llu; free min/reserved/target=%u/%u/%u",
-      native_ram_block_sparse,native_ram_block_bytes>>20,native_ram_block_resident_bytes>>10,
-      vm_page_free_min,vm_page_free_reserved,vm_page_free_target);line(36,b,0xffffff00);
-  }
   if (visible->frozen) {
     // Capture without touching the controller, including when an interrupted
     // transfer owns its DMA buffer. Keep cached vs live evidence distinct.
@@ -834,34 +827,9 @@ static void touch_fill(unsigned x0,unsigned y0,unsigned x1,unsigned y1,uint32_t 
 char boot_progress_ext[8][48];
 // Two wider GPU rows (GPU7, GPU8) for result lines that do not fit 47 columns; the live banner only.
 char boot_progress_ext_wide[2][112];
-// Data persistence counters (NativeRamBlock): ext slots 2-3 are formatted here from them. State: 0 off, 1 blank probe, 2 resumed,
-// 3 fresh, 4 refused/failed, 5 degraded by an I/O error, 6 resumed read-only probe.
-extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
-extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
-extern volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
-extern volatile uint32_t native_data_persist_gpt_after __attribute__((weak_import));
-extern volatile uint64_t native_data_persist_pages __attribute__((weak_import));
-extern volatile uint64_t native_data_persist_loaded __attribute__((weak_import));
-extern volatile uint64_t native_data_persist_writes __attribute__((weak_import));
-extern volatile uint64_t native_data_persist_syncs __attribute__((weak_import));
-extern volatile uint64_t native_data_persist_errors __attribute__((weak_import));
-extern volatile uint64_t native_data_persist_first_lba __attribute__((weak_import));
-extern volatile uint64_t native_data_persist_present __attribute__((weak_import));
-static void ext_data_rows(void) {
-  if(!&native_data_persist_state || !native_data_persist_state)return;
-  char a[48],b[48];
-  snprintf(a,sizeof a,"DATA st=%u hdr=%u gpt=%x/%x lba=%llx",native_data_persist_state,native_data_persist_header,
-    native_data_persist_gpt,native_data_persist_gpt_after,(unsigned long long)native_data_persist_first_lba);
-  snprintf(b,sizeof b,"pres=%llu ld=%llu wr=%llu sy=%llu er=%llu",(unsigned long long)native_data_persist_present,
-    (unsigned long long)native_data_persist_loaded,(unsigned long long)native_data_persist_writes,
-    (unsigned long long)native_data_persist_syncs,(unsigned long long)native_data_persist_errors);
-  for(unsigned i=0;i<47;++i){boot_progress_ext[2][i]=a[i]?a[i]:' ';boot_progress_ext[3][i]=b[i]?b[i]:' ';}
-  boot_progress_ext[2][47]=boot_progress_ext[3][47]=0;
-}
 static char ext_drawn[8][48];
 static unsigned ext_bound_seen;
 static void ext_overlay_locked(void) {
-  ext_data_rows();
   if(!display.bound){ext_bound_seen=0;return;}
   if(!ext_bound_seen){memset(ext_drawn,0,sizeof(ext_drawn));ext_bound_seen=1;}
   unsigned x0=BP_COLS*6*display.scale+8;

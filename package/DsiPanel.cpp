@@ -528,3 +528,212 @@ extern "C" void zeta_dsi_survey(volatile unsigned char *mdp) {
     survey(mdp);
     if (mode == 2 && mdp) bringUp(mdp);
 }
+
+// The panels' brightness: both take it as DCS 0x51 with the level's high byte first ("qcom,mdss-dsi-bl-inverted-dbv"), 1..0x7ff
+// (bl-min-level, bl-max-level). A write is one packet by the controller's command DMA in HS mode, between two frames: the caller has
+// waited for the panels to take the last one, and the controller's own idle bit is waited for as well (stock dsi_ctrl.c
+// dsi_ctrl_wait_for_cmd_mode_mdp_idle, DSI_STATUS bit 2). The on-commands above leave 0x24d on the right panel, the firmware the same
+// on the left one.
+namespace {
+Mmio gPanelDsi[2], gPanelCommand;
+uint64_t gPanelPhysical;
+volatile uint32_t gPanelWanted = 400;   // until iOS says how bright; both panels alike
+uint32_t gPanelShown;
+unsigned gPanelFailed;
+
+bool panelWrite(const Mmio &dsi, uint32_t offset, unsigned size) {
+    for (unsigned i = 0; dsi.rd(0x08) & (1U << 2); ++i) {
+        if (i == 200) return false;
+        IODelay(10);
+    }
+    uint32_t dma = dsi.rd(kDsiCmdDmaCtrl);
+    dma |= 1U << 28;
+    dma &= ~((1U << 31) | (1U << 30) | (1U << 29) | (1U << 24) | (1U << 26));
+    dsi.wr(kDsiCmdDmaCtrl, dma);
+    dsi.wr(kDsiDmaFifoCtrl, dsi.rd(kDsiDmaFifoCtrl) | (1U << 20) | (1U << 16));
+    dsi.wr(kDsiDmaCmdOffset, (uint32_t)gPanelPhysical + offset);
+    dsi.wr(kDsiDmaCmdLength, size);
+    dsi.wr(kDsiIntCtrl, (dsi.rd(kDsiIntCtrl) & 0x55555555U) | 1);
+    dsi.wr(kDsiDmaSwTrigger, 1);
+    bool done = false;
+    for (unsigned i = 0; i < 500 && !done; ++i) {
+        done = dsi.rd(kDsiIntCtrl) & 1;
+        if (!done) IODelay(10);
+    }
+    dsi.wr(kDsiIntCtrl, (dsi.rd(kDsiIntCtrl) & 0x55555555U) | 1);
+    return done;
+}
+}
+
+namespace {
+// iOS turns the display off and on (NativeLegacyDisplay.cpp dPowerAction). Asleep the panels are in the stock off-command's state and
+// the links' clocks stand still, with the display engine at the crystal's 19.2 MHz: about 1 W less than black pictures.
+enum PanelPower : uint32_t {kPanelOn, kPanelAsleep, kPanelWaking, kPanelFirstFrame};
+volatile uint32_t gPanelPower = kPanelOn;
+uint64_t gPanelWoken;
+Mmio gPanelClocks;
+uint32_t gPanelMdpSource;
+constexpr uint32_t kMdpClock = 0x20c4;                                     // disp_cc_mdss_mdp_clk_src
+constexpr uint32_t kLinkBranches[] = {0x2004, 0x2008, 0x2028, 0x202c, 0x2030, 0x2034, 0x2038, 0x203c};  // pclk, byte, intf, esc
+
+bool panelOpen() {
+    if (gPanelCommand.va) return true;
+    // The second half of the command window (bringUp).
+    gPanelPhysical = 0xe1000000ULL + 0x2300000 - 0x200;
+    return gPanelDsi[0].open(0x0ae94000, 0xc00) && gPanelDsi[1].open(0x0ae96000, 0xc00) && gPanelClocks.open(kDispCc, 0x4000) &&
+        gPanelCommand.open(gPanelPhysical & ~0xfffULL, 0x1000);
+}
+// One command without a wait to both panels: the header as Bringup::send packs it, then the payload padded to words.
+bool panelBoth(uint8_t type, const uint8_t *payload, uint16_t length) {
+    const bool isLong = type == 0x39 || type == 0x0a;
+    uint8_t out[4 + 128] = {};
+    if (length > 128) return false;
+    uint32_t size = 4;
+    out[2] = type; out[3] = isLong ? 0xc0 : 0x80;
+    if (isLong) {
+        out[0] = (uint8_t)length;
+        memcpy(out + 4, payload, length);
+        size = 4 + length;
+        while (size & 3) out[size++] = 0xff;
+    } else {
+        out[0] = payload[0]; out[1] = length > 1 ? payload[1] : 0;
+    }
+    const uint32_t offset = (uint32_t)(gPanelPhysical & 0xfff);
+    for (uint32_t i = 0; i < size; i += 4)
+        gPanelCommand.wr(offset + i, (uint32_t)out[i] | (uint32_t)out[i + 1] << 8 | (uint32_t)out[i + 2] << 16 | (uint32_t)out[i + 3] << 24);
+    bool sent = true;
+    for (auto &dsi : gPanelDsi) if ((dsi.rd(kDsiCtrl) & 5) == 5) sent = panelWrite(dsi, 0, size) && sent;
+    return sent;
+}
+// What each panel says about itself: DCS 0x0a, 0x08 asleep, 0x9c on. The answer is one packet, 0x21 and the byte, first byte on top.
+uint32_t panelState() {
+    uint32_t state = 0;
+    const uint32_t offset = (uint32_t)(gPanelPhysical & 0xfff);
+    for (auto &dsi : gPanelDsi) {
+        dsi.wr(0x1d4, 1); dsi.wr(0x1d4, 0);
+        gPanelCommand.wr(offset, 0x0aU | 0x06U << 16 | 0xa0U << 24);     // a read: the bus is turned round after it
+        const bool sent = (dsi.rd(kDsiCtrl) & 5) == 5 && panelWrite(dsi, 0, 4);
+        IOSleep(1);
+        const uint32_t answer = dsi.rd(0x6c);
+        state = state << 8 | (sent && answer >> 24 == 0x21 ? answer >> 16 & 0xff : 0);
+    }
+    return state;
+}
+void panelClocks(bool on) {
+    if (on) {
+        gPanelClocks.wr(kMdpClock + 4, gPanelMdpSource);
+        gPanelClocks.wr(kMdpClock, gPanelClocks.rd(kMdpClock) | 1);
+    }
+    for (uint32_t branch : kLinkBranches) gPanelClocks.wr(branch, on ? gPanelClocks.rd(branch) | 1 : gPanelClocks.rd(branch) & ~1U);
+    if (!on) {
+        gPanelMdpSource = gPanelClocks.rd(kMdpClock + 4);
+        gPanelClocks.wr(kMdpClock + 4, 0);
+        gPanelClocks.wr(kMdpClock, gPanelClocks.rd(kMdpClock) | 1);
+    }
+    for (unsigned i = 0; i < 200; ++i) {
+        bool all = !(gPanelClocks.rd(kMdpClock) & 1);
+        for (uint32_t branch : kLinkBranches) all = all && (gPanelClocks.rd(branch) >> 31 == (on ? 0U : 1U));
+        if (all) break;
+        IODelay(10);
+    }
+    if (on) for (auto &dsi : gPanelDsi) {dsi.wr(kPhy + kPhyRbufCtrl, 0); dsi.wr(kPhy + kPhyRbufCtrl, 1);}   // as Bringup::clocks
+}
+// How often the panels show their picture: 60 a second as the boot loader leaves them and as after every sleep-out (76 00 in the
+// on-commands), 90 with the dtsi's timing@1, which differs from timing@0 in that byte alone (surface-dsi-switch-rr-90-commands). With it go the
+// tear check's lines (sde_encoder_phys_cmd_tearcheck_config: 19.2 MHz over lines times rate) and the pin that tells the rest of the
+// phone (surface_panel.c, surface-platform-freq-sel-gpio: 167 high at 90).
+volatile unsigned gPanelHz = 90;
+unsigned gPanelHzNow = 60;
+void panelRate(unsigned hz) {
+    static Mmio mdp, pin;
+    if (!mdp.va && !mdp.open(0x0ae36000, 0x2000)) return;
+    const uint8_t mode[2] = {0x76, (uint8_t)(hz == 90 ? 1 : 0)};
+    const bool sent = panelBoth(0x15, mode, 2);
+    for (uint32_t intf = 0; intf < 2; ++intf) {
+        const uint32_t r = intf * 0x1000 + 0x288;
+        mdp.wr(r, (mdp.rd(r) & ~0x7ffffU) | 19200000U / (1892U * hz));
+    }
+    if (pin.va || pin.open(kTlmm + 167 * 0x1000ULL, 0x1000)) {
+        pin.wr(4, hz == 90 ? 2 : 0);
+        pin.wr(0, (pin.rd(0) & ~(0xfU << 2)) | 1U << 9);
+    }
+    gPanelHzNow = hz;
+    IOLog("zeta-panel: %u pictures a second (%s)\n", hz, sent ? "taken" : "NOT TAKEN");
+}
+}
+
+extern "C" bool zeta_panel_asleep(void) {return gPanelPower == kPanelAsleep;}
+// Both on the display's work loop with no frame in flight. Off is the dtsi's off-command without its software reset: the panels keep
+// their settings. On starts them; the rest follows with the first frame (zeta_panel_between_frames), 130 ms after at the earliest.
+extern "C" void zeta_panel_power(bool on) {
+    const uint32_t now = gPanelPower;
+    if (on == (now != kPanelAsleep) || !panelOpen()) return;
+    static const uint8_t kOff = 0x28, kSleepIn = 0x10, kSleepOut = 0x11;
+    if (!on) {
+        if (now == kPanelWaking) IOSleep(130);
+        const bool off = panelBoth(0x05, &kOff, 1);
+        IOSleep(20);
+        const bool in = panelBoth(0x05, &kSleepIn, 1);
+        IOSleep(110);
+        const uint32_t state = panelState();
+        IOLog("zeta-panel: off (%s), the panels say %#06x\n", off && in ? "taken" : "NOT TAKEN", state);
+        gPanelPower = kPanelAsleep;
+        panelClocks(false);
+        return;
+    }
+    panelClocks(true);
+    const bool sent = panelBoth(0x05, &kSleepOut, 1);
+    gPanelWoken = mach_absolute_time();
+    gPanelPower = kPanelWaking;
+    if (!sent) IOLog("zeta-panel: the panels did not take the wake command\n");
+}
+// After a frame was started: the first one after a wake is waited for and shown.
+extern "C" bool zeta_panel_first_frame(void) {return gPanelPower == kPanelFirstFrame;}
+extern "C" void zeta_panel_show(void) {
+    static const uint8_t kOnCommand = 0x29;
+    const bool sent = panelBoth(0x05, &kOnCommand, 1);
+    gPanelPower = kPanelOn;
+    IOSleep(2);
+    IOLog("zeta-panel: on (%s) after %llu ms, the panels say %#06x\n", sent ? "taken" : "NOT TAKEN",
+          (mach_absolute_time() - gPanelWoken) / 19200, panelState());
+}
+
+extern "C" void zeta_panel_brightness(unsigned level) {gPanelWanted = level > 0x7ff ? 0x7ff : level;}
+extern "C" bool zeta_panel_waiting(void) {
+    return gPanelPower != kPanelAsleep && (gPanelPower != kPanelOn || (gPanelWanted != gPanelShown && gPanelFailed < 4));
+}
+// 60 or 90 from the next picture on, 0 asks. What the panels do now.
+extern "C" unsigned zeta_panel_hz(unsigned hz) {
+    if (hz == 60 || hz == 90) gPanelHz = hz;
+    return gPanelHzNow;
+}
+extern "C" unsigned zeta_panel_brightness_now(void) {return gPanelShown;}
+// Called before each frame is started, with none in flight.
+extern "C" void zeta_panel_between_frames(void) {
+    if (gPanelPower == kPanelWaking) {
+        const uint64_t ms = (mach_absolute_time() - gPanelWoken) / 19200;
+        if (ms < 130) IOSleep((unsigned)(130 - ms));
+        // The on-commands that follow sleep-out: it loads the panel's own values for these.
+        bool after = false;
+        for (size_t at = 0; at < sizeof(kOnCommands);) {
+            const uint16_t length = (uint16_t)(kOnCommands[at + 5] << 8 | kOnCommands[at + 6]);
+            if (after && !panelBoth(kOnCommands[at], kOnCommands + at + 7, length)) IOLog("zeta-panel: command %#x was not taken\n", kOnCommands[at + 7]);
+            if (kOnCommands[at + 7] == 0x11 && length == 1) after = true;
+            at += 7 + (size_t)length;
+        }
+        gPanelPower = kPanelFirstFrame;
+        gPanelShown = ~0U;
+        gPanelHzNow = 60;
+    }
+    if (gPanelHz != gPanelHzNow && panelOpen()) panelRate(gPanelHz);
+    const uint32_t level = gPanelWanted;
+    if (level == gPanelShown || gPanelFailed >= 4) return;
+    if (!panelOpen()) {gPanelFailed = 4; return;}
+    const uint32_t offset = (uint32_t)(gPanelPhysical & 0xfff);
+    gPanelCommand.wr(offset, 3U | 0x39U << 16 | 0xc0U << 24);
+    gPanelCommand.wr(offset + 4, 0x51U | (level >> 8) << 8 | (level & 0xff) << 16 | 0xffU << 24);
+    bool sent = true;
+    for (auto &dsi : gPanelDsi) if ((dsi.rd(kDsiCtrl) & 5) == 5) sent = panelWrite(dsi, 0, 8) && sent;
+    if (sent) gPanelFailed = 0; else {++gPanelFailed; IOLog("zeta-panel: brightness %u was not taken\n", level);}
+    gPanelShown = level;
+}

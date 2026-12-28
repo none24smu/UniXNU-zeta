@@ -2,11 +2,13 @@
  * phone's own hinge sensor has a driver. An iPhone Duo without a hinge angle counts as closed and shows everything on its outer screen.
  * Also tells iOS which way the phone is held (UIDeviceOrientation: 1 upright, 3 and 4 opened wide), the way an iPhone's
  * always-on processor does: a HID service of page 0x20 usage 0x8a whose events carry the orientation. After the sibling port's
- * hid_orientation.h. For as long as there is no motion sensor driver. */
+ * hid_orientation.h. For as long as there is no motion sensor driver.
+ * Without ROUNDS (the job that iOS starts) the phone lies flat with the screens up, 5: iOS then keeps the way it opens, and does not take
+ * a charging phone for one that stands on a table, which it turns into a StandBy clock as soon as it locks. */
 #include <stdint.h>
 typedef const void *T; typedef long I;
 extern void *dlopen(const char*,int),*dlsym(void*,const char*); extern int printf(const char*,...),atoi(const char*);
-extern unsigned sleep(unsigned); extern uint64_t mach_absolute_time(void); extern void *dispatch_queue_create(const char*,void*);
+extern unsigned sleep(unsigned); extern void exit(int) __attribute__((noreturn)); extern uint64_t mach_absolute_time(void); extern void *dispatch_queue_create(const char*,void*);
 static void *h; static int opened;
 #define F(r,n,a) r(*n)a=(r(*)a)dlsym(h,#n); if(!n){printf("no " #n "\n");return 1;}
 static T props; static T(*get)(T,T); static T(*hold)(T);
@@ -31,8 +33,11 @@ static struct cb callbacks3; static T props3; static int position; static T(*mak
 static T pose_event(void){uint8_t r[8]={2,position,position,position,angle>0?3:1,angle>0&&position==1?10:0,2,0}; return make_vendor(0,mach_absolute_time(),0xff0c,0x1d,0,r,8,0);}
 static T p_copy3(void*t,void*c,T s,T k){T v=get(props3,k); return v?hold(v):0;}
 static T p_event3(void*t,void*c,T s,uint32_t type,T matching,uint32_t options){static int n; if(n++<4)printf("pose asked for event %u\n",type); return type==1?pose_event():0;}
+/* These services live inside backboardd and end with it. Without the hinge iOS takes the phone for closed and lights only its outer screen, so
+ * when the event system starts anew this program ends, and launchd starts it again (KeepAlive) with new services. */
+static void restarted(void*target,void*context){printf("the event system started anew\n"); exit(1);}
 int main(int argc,char**argv){
-    int want=argc>1?atoi(argv[1]):0,round=0; uint64_t stamp=0;
+    int want=argc>1?atoi(argv[1]):0,round=0; if(argc==2&&want==1)want=5; uint64_t stamp=0;
     h=dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",2); F(int,BKHIDServicesGetCurrentDeviceOrientation,(void))
     printf("orientation is %d\n",BKHIDServicesGetCurrentDeviceOrientation()); if(want<1||want>6)return 0;
     h=dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",2);
@@ -51,6 +56,7 @@ int main(int argc,char**argv){
     F(unsigned char,IOHIDVirtualServiceClientDispatchEvent,(T,T)) F(T,IOHIDEventCreateDeviceOrientationEventWithUsage,(T,uint64_t,uint32_t,uint32_t)) F(T,IOHIDEventCreateVendorDefinedEvent,(T,uint64_t,uint32_t,uint32_t,uint32_t,const uint8_t*,I,uint32_t))
     F(void,IOHIDEventSetIntegerValue,(T,uint32_t,I)) F(void,IOHIDEventAppendEvent,(T,T,uint32_t)) F(T,IOHIDServiceClientGetRegistryID,(T)) F(void,IOHIDEventSetSenderID,(T,uint64_t))
     T client=IOHIDEventSystemClientCreateWithType(0,3,0); if(!client){printf("no event system\n");return 1;}
+    F(void,IOHIDEventSystemClientRegisterResetCallback,(T,void(*)(void*,void*),void*,void*)) IOHIDEventSystemClientRegisterResetCallback(client,restarted,0,0);
     IOHIDEventSystemClientScheduleWithDispatchQueue(client,dispatch_queue_create("zeta.orientation",0));
     callbacks.version=2; callbacks.note=(void*)p_note; callbacks.set=(void*)p_set; callbacks.copy=(void*)p_copy;
     T service=IOHIDVirtualServiceClientCreateWithCallbacks(client,d,&callbacks,0,0); printf("orientation service %p\n",service); if(!service)return 1;

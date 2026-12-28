@@ -57,6 +57,10 @@ extern "C" {
 volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 }
+extern "C" kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern "C" void gic_v3_spi_mask(uint32_t intid);
+extern "C" void zeta_pace_boost(unsigned ms);   // CpuFreqProbe.cpp: full speed while the phone is used
+extern "C" bool zeta_panel_asleep(void);         // DsiPanel.cpp
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
@@ -66,7 +70,18 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
 
 namespace {
 // sheng TouchProbe.cpp's publish: the finger set under the seqlock, then the sink. Coordinates 0..32767 across the span.
+// Nothing while the panels sleep, as an iPhone's digitizer: a finger that lands on the dark screen (a pocket's too) stays unseen until it
+// lifts, one that was down when the screen went dark lifts. iOS asks its own digitizer for that (backboardd's UISensor mode), and took
+// touches on the dark lock screen for real ones here: a swipe unlocked the phone, a tap opened a program (2026-12-27).
+bool gDarkTouch;
 void publish(unsigned count, const int *ids, const int *xs, const int *ys) {
+    if (count && zeta_panel_asleep()) gDarkTouch = true;
+    if (gDarkTouch) {
+        gDarkTouch = count != 0;
+        if (!native_touch_count) return;
+        count = 0;
+    }
+    zeta_pace_boost(2500);
     native_touch_seq = native_touch_seq + 1;
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_count = count;
@@ -87,6 +102,18 @@ void stroke(int id, int x, int y0, int y1, unsigned frames) {
         IOSleep(8);
     }
     publish(0, &id, &x, &y1);
+    gScripted = false;
+}
+// The kernel shell's finger: from (x, y) to (x2, y2) in ms milliseconds.
+void finger(int x, int y, int x2, int y2, unsigned ms) {
+    const int id = 7, steps = (int)ms / 8 + 1;
+    gScripted = true;
+    for (int f = 0; f <= steps; ++f) {
+        const int px = x + (x2 - x) * f / steps, py = y + (y2 - y) * f / steps;
+        publish(1, &id, &px, &py);
+        IOSleep(8);
+    }
+    publish(0, &id, &x2, &y2);
     gScripted = false;
 }
 // zeta-swipe=<s>: s seconds after the probe starts, swipes up from the bottom edge (y 0.999 to 0.55) as sheng's swipe run
@@ -302,7 +329,44 @@ struct Touch {
         return r == 0;
     }
     bool irqLow() const {return !(tlmm[5].rd(4) & 1);}
+    // The controller pulls pin 84 low while it has a report: a level interrupt of the pin block (lahaina.dtsi: tlmm, GIC_SPI 208). Pin
+    // registers as in pinctrl-lahaina.c: +8 enable 0, polarity 1, detection 2..3, raw status 4, target 5..7 (3 = these processors); +12 status.
+    enum : uint32_t {kPinInterrupt = 32 + 208, kPinQuiet = 1u << 4 | 3u << 5, kPinArmed = kPinQuiet | 1};
+    volatile uint32_t pinCame = 0, pinStrays = 0;
+    bool pinInterrupt = false;
+    unsigned pinMissed = 0;
+    static void pinArrived(void *context, uint32_t) {
+        Touch *const t = static_cast<Touch *>(context);
+        if ((t->tlmm[5].rd(8) & 1) && (t->tlmm[5].rd(12) & 1)) {
+            t->tlmm[5].wr(8, kPinQuiet);   // quiet until the report has been read
+            t->pinCame = t->pinCame + 1;
+            thread_wakeup((event_t)&t->pinCame);
+        } else if ((t->pinStrays = t->pinStrays + 1) == 2000) gic_v3_spi_mask(kPinInterrupt);   // another pin's, and nobody answers it
+    }
+    void usePinInterrupt() {
+        tlmm[5].wr(8, kPinQuiet);
+        tlmm[5].wr(12, 0);
+        pinInterrupt = gic_v3_spi_attach(kPinInterrupt, false, pinArrived, this) == KERN_SUCCESS;
+        IOLog("zeta-touch: the controller's interrupt %s\n", pinInterrupt ? "is used" : "could NOT be attached: looking every 0.1 ms");
+    }
     bool waitIrq(unsigned ms) {
+        if (pinInterrupt) {
+            if (irqLow()) return true;
+            uint64_t until;
+            clock_interval_to_deadline(ms, kMillisecondScale, &until);
+            const uint32_t before = pinCame;
+            assert_wait_deadline((event_t)&pinCame, THREAD_UNINT, until);
+            tlmm[5].wr(12, 0);
+            tlmm[5].wr(8, kPinArmed);
+            thread_block(THREAD_CONTINUE_NULL);
+            tlmm[5].wr(8, kPinQuiet);
+            const bool low = irqLow();
+            if (low && pinCame == before && mach_absolute_time() >= until && ++pinMissed == 3) {
+                pinInterrupt = false;
+                IOLog("zeta-touch: reports came WITHOUT the interrupt (%u others'): looking every 0.1 ms again\n", pinStrays);
+            }
+            return low;
+        }
         for (unsigned i = 0; i < ms * 10; ++i) {
             if (irqLow()) return true;
             IODelay(100);
@@ -497,8 +561,8 @@ struct Touch {
         const uint64_t now = mach_absolute_time();
         if (!heatRateStart) heatRateStart = now;
         if (now - heatRateStart >= 10ull * 19200000) {
-            IOLog("zeta-touch: per 10 s: grids right %u left %u, metadata right %u left %u\n", heatRate[0], heatRate[1], metaRate[0],
-                  metaRate[1]);
+            IOLog("zeta-touch: per 10 s: grids right %u left %u, metadata right %u left %u; interrupts %u, others' %u\n", heatRate[0], heatRate[1],
+                  metaRate[0], metaRate[1], pinCame, pinStrays);
             heatRate[0] = heatRate[1] = metaRate[0] = metaRate[1] = 0;
             heatRateStart = now;
         }
@@ -544,9 +608,10 @@ struct Touch {
         const uint64_t end = mach_absolute_time() + (uint64_t)seconds * 19200000;
         flip = bootArg("zeta-touch-flip");
         hinge = bootArg("zeta-span-hinge", 66);   // NativeLegacyDisplay spans 1344 + 66 + 1344
+        if (!pinInterrupt && !pinMissed) usePinInterrupt();
         while (!seconds || mach_absolute_time() < end) {
             liftQuiet();
-            if (!waitIrq(20)) continue;
+            if (!waitIrq(pinInterrupt && !trackers[0].count && !trackers[1].count ? 1000 : 20)) continue;
             size_t length = 0;
             const int type = input(&length);
             if (type < 0) {IOSleep(5); continue;}
@@ -605,3 +670,4 @@ void zeta_touch_probe(void) {
         if (kernel_thread_start(swipeThread, reinterpret_cast<void *>(uintptr_t(after)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
 }
+extern "C" void native_touch_finger(int x, int y, int x2, int y2, unsigned ms) { finger(x, y, x2, y2, ms); }

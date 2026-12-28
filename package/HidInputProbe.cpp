@@ -54,6 +54,7 @@ extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[1
 void native_touch_set_sink(void (*sink)(void *), void *context);
 }
 
+extern "C" void zeta_pace_boost(unsigned ms);   // CpuFreqProbe.cpp
 namespace {
 const char kFamily[] = "com.apple.iokit.IOHIDFamily";
 // IOHIDDevice vtable, KDK 25F84: slot N is the word at vptr + 8 * N; 334 slots, then a zero word.
@@ -69,14 +70,11 @@ const SlotName kChecked[] = {
     {22, "__ZN11IOHIDDevice4freeEv"},
     {190, "__ZN11IOHIDDevice5startEP9IOService"},
 };
-// NativeHidInput's descriptor: a boot keyboard (report 1), so the generic keyboard personality matches, and Consumer Menu (report 2).
+// The buttons: Consumer / Consumer Control, as an iPhone's are, with Consumer Menu in report 2. NativeHidInput's device is a boot
+// keyboard with these keys, and with a hardware keyboard UIKit moves a keyboard focus: SpringBoard then collected every focusable
+// view of the Home Screen for each step of a scroll, half of its main thread's time.
 const uint8_t kDescriptor[] = {
-    0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,
-    0x05,0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,0x25,0x01,
-    0x75,0x01,0x95,0x08,0x81,0x02,
-    0x75,0x08,0x95,0x01,0x81,0x03,
-    0x19,0x00,0x29,0x65,0x15,0x00,0x25,0x65,
-    0x75,0x08,0x95,0x06,0x81,0x00,
+    0x05,0x0c,0x09,0x01,0xa1,0x01,
     0x85,0x02,0x05,0x0c,0x09,0x40,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x01,0x81,0x02,
     0x75,0x07,0x95,0x01,0x81,0x03,
@@ -479,6 +477,7 @@ void powerPoll(OSObject *, IOTimerEventSource *source) {
     if (status >= 0 && gPowerButton.sample((status & 0x80) != 0) && gPower.request())
         __atomic_fetch_add(&zeta_hid_power_stats[0], 1, __ATOMIC_RELAXED);
     volumePoll(status);
+    if (status > 0 && (status & 0xc0)) zeta_pace_boost(4000);   // the power key or volume down is held
     source->setTimeoutMS(40);
 }
 
@@ -614,14 +613,14 @@ bool bind() {
     return true;
 }
 
-// The plug-in's "HID Keyboard Driver" personality, without its pointer acceleration curves (a keyboard has no pointer).
+// The plug-in's "HID Keyboard Driver" personality for the buttons, without its pointer acceleration curves (they have no pointer).
 bool addKeyboardPersonality() {
     OSDictionary *personality = OSDictionary::withCapacity(5);
     OSArray *pairs = OSArray::withCapacity(2);
     OSArray *personalities = OSArray::withCapacity(1);
     bool ok = personality && pairs && personalities;
-    // Keyboard, Keypad; with the digitizer also Digitizer / Touch Screen (the plug-in's digitizer personality is the same class).
-    static const unsigned kUsages[][2] = {{1, 6}, {1, 7}, {0x0d, 4}};
+    // Consumer Control; with the digitizer also Digitizer / Touch Screen (the plug-in's digitizer personality is the same class).
+    static const unsigned kUsages[][2] = {{0x0c, 1}, {0x0d, 4}};
     for (const auto &usage : kUsages) {
         if (usage[0] == 0x0d && !gSplit) continue;
         OSDictionary *pair = OSDictionary::withCapacity(2);

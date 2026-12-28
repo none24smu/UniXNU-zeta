@@ -47,10 +47,20 @@ extern "C" void zeta_touch_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" void zeta_shell_start(void) __attribute__((weak_import));
 extern "C" void zeta_dsi_survey(volatile unsigned char *mdp);
+extern "C" void zeta_panel_between_frames(void);   // DsiPanel.cpp
+extern "C" bool zeta_panel_waiting(void);
+extern "C" unsigned zeta_panel_hz(unsigned hz);
+extern "C" bool zeta_panel_asleep(void);
+extern "C" void zeta_panel_power(bool on);
+extern "C" bool zeta_panel_first_frame(void);
+extern "C" void zeta_panel_show(void);
+extern "C" void zeta_panel_nits(uint32_t fixed);   // ZetaBacklight.cpp
 extern "C" uint64_t mach_continuous_time(void);
 // The GPU hand-off presenter (UniXNU drivers/NativeMobileDisplay/NativeGOPPresenter.cpp, sheng-fb-gpu=1).
 extern "C" IOService *native_gop_presenter_create(void);
 extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
+// Whether the next offered frame may be shown from its own image, without the copy (NativeGOPPresenter.cpp).
+extern "C" volatile uint32_t native_gop_direct __attribute__((weak_import));
 extern "C" bool native_gop_gpu_offer(IOService *presenter, void *display, IOMemoryDescriptor *, uint64_t stride, uint32_t width,
     uint32_t height);
 
@@ -62,7 +72,7 @@ const char kSurfaceKext[] = "com.apple.iokit.IOSurface";
 constexpr unsigned kSlots = 473;
 enum : unsigned {
     kFree = 22, kRegisterService = 188, kStart = 190, kStop = 191, kNewUserClient = 245, kSetPowerState = 259,
-    kIsMainDisplay = 289, kGetDotPitch = 293, kStartHardware = 401, kSwapBegin = 403, kSwapComplete = 408,
+    kSetProperties = 100, kIsMainDisplay = 289, kGetDotPitch = 293, kStartHardware = 401, kSwapBegin = 403, kSwapComplete = 408,
     kVerifySwap = 409, kPowerAction = 469,
     // Pure in IOMobileFramebufferService; sheng's iOS 17 slots 213 and 337 in the same order.
     kSupportedFrameInfo = 319, kCollectCompletionReports = 452,
@@ -77,6 +87,7 @@ const SlotName kOverridden[] = {
     {kStart, "__ZN25IOMobileFramebufferLegacy5startEP9IOService"},
     {kStop, "__ZN25IOMobileFramebufferLegacy4stopEP9IOService"},
     {kNewUserClient, "__ZN25IOMobileFramebufferLegacy13newUserClientEP4taskPvjPP12IOUserClient"},
+    {kSetProperties, "__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject"},
     {kSetPowerState, "__ZN25IOMobileFramebufferLegacy13setPowerStateEmP9IOService"},
     {kIsMainDisplay, "__ZNK25IOMobileFramebufferLegacy15is_main_displayEv"},
     {kGetDotPitch, "__ZN25IOMobileFramebufferLegacy13get_dot_pitchEPj"},
@@ -97,6 +108,10 @@ constexpr size_t kRequestSurfaces = 0xac0;                       // swap_submit,
 constexpr unsigned kLayers = 3;
 constexpr size_t kRequestSwapID = 0x334, kRequestUpdated = 0x338;
 constexpr size_t kVsyncClients = 0x1808;                        // notification list, type 5 (swap_notify_dispatch_gated)
+// What is really powered, the controller and the panel ("IOMFB power info ..."): the panel's driver writes them, nothing in the family
+// does. While the first is 0 on a display that switches its power, swap_wait_gated refuses every wait and the render server stops drawing.
+constexpr size_t kControllerPowered = 0x1924, kPanelPowered = 0x1928;
+constexpr size_t kSwitchesPower = 0x8c;                         // cleared by start; without it request_power_change is refused
 constexpr size_t kNotifyLists = 0x17b8;                         // add_notification_gated: one list per type 0..7, 16 bytes
 
 struct Binding {
@@ -149,6 +164,18 @@ PresentTiming gTiming;
 // time from the offer to the reported copy, and the gap between presents.
 struct GpuTiming {uint64_t offers, done, failed, copy, copyMax, gaps, gap, gapMin, last; int lastStatus;};
 GpuTiming gGpu;
+// When the last pictures of the inner screen came to the front of the queue and when they were on it (shell: frames).
+constexpr unsigned kFrameLog = 512;
+// Marks for XNU's event recorder (shell: trace), nothing while it is off: a refresh, a picture handed over, and on the screen.
+extern "C" void kernel_debug(uint32_t debugid, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+enum : uint32_t {kTraceRefresh = 0xa0020004, kTraceHandedOver = 0xa0020008, kTraceShown = 0xa002000c};
+struct FrameTimes {uint64_t begun, shown; uint32_t swap;} gFrames[kFrameLog];
+unsigned gFrameCount;
+void frameShown(uint32_t swap, uint64_t begun) {
+    kernel_debug(kTraceShown, swap, begun, 0, 0, 0);
+    gFrames[gFrameCount % kFrameLog] = {begun, mach_absolute_time(), swap};
+    __atomic_store_n(&gFrameCount, gFrameCount + 1, __ATOMIC_RELEASE);
+}
 IOService *gHandoff;
 void timingAdd(uint64_t &sum, uint64_t &max, uint64_t ticks) {
     sum += ticks;
@@ -218,8 +245,8 @@ void addValidated(Display *display, const void *request) {
 
 // The firmware lit the panel: the original state setter (slot 469, request {skip requested, requested, skip
 // powered, powered, changed}) with only the powered word named, as sheng's announcePoweredByFirmware.
+struct StateRequest {uint32_t skipRequested, requested, skipPowered, powered; uint8_t changed; uint8_t pad[11];};
 void announcePoweredByFirmware(IOService *self) {
-    struct StateRequest {uint32_t skipRequested, requested, skipPowered, powered; uint8_t changed; uint8_t pad[11];};
     StateRequest request = {1, 0, 0, 1, 1, {}};
     original<int (*)(IOService *, StateRequest *, bool)>(kPowerAction)(self, &request, false);
 }
@@ -320,7 +347,7 @@ struct Dpu {
     IOMemoryDescriptor *memory, *smmuMemory, *dsiMemory;
     IOMemoryMap *map, *smmuMap, *dsiMap;
     volatile unsigned char *base, *smmu, *dsi;
-    IOTimerEventSource *watch;
+    IOTimerEventSource *watch, *light;
     unsigned watched, ticks, healthLogs, underruns;
     uint64_t lastStart;
     uint32_t pending;                                               // PP done bits of the transfer in flight
@@ -442,10 +469,66 @@ void dpuIdle() {
     }
     gDpu.pending = 0;
 }
+// The display reads the GPU's picture by itself, tiled and compressed (UBWC 4.0) as the GPU left it: the Metal plugin names the image a
+// finished swap shows (native_legacy_show_picture) instead of copying it into the scanout's rows, as Android's composer hands its client
+// target over on this phone. Register values: vendor sde_hw_sspp.c setup_format, setup_rects and setup_sourceaddress for ABGR8888 with
+// DRM_FORMAT_MOD_QCOM_COMPRESSED (the GPU stores BGRA images in R, G, B, A order when they are tiled), sde_formats.c for the layout: the
+// marks of the 16x4 tiles first, then the tiles. highest-bank-bit 3 is LPDDR5's (lahaina-sde-common.dtsi) and the GPU's (GpuPowerProbe.cpp).
+struct Scan {
+    bool allow, copying;                // direct pictures wanted (shell: scan); a copy for a picture of the screen is on its way
+    uint64_t offered, next, now;        // physical address, 0: the scanout's rows
+    uint64_t offeredBytes, begun;
+    uint64_t direct, copied, errors;
+    IOMemoryDescriptor *memory; uint64_t stride;   // the surface on the screen, for a copy of it
+    uint32_t rows[2][9];                // the pipes as they read rows
+    bool saved;
+};
+Scan gScan = {true};
+constexpr size_t kScanPipes[2] = {0x5000, 0x7000};                 // VIG0 on CTL_0, VIG1 on CTL_1
+constexpr size_t kScanRegisters[9] = {0x14, 0x1c, 0x24, 0x28, 0x30, 0x34, 0x38, 0x44, 0x48};
+struct ScanLayout {uint32_t row, markRow, marks, bytes;};
+ScanLayout scanLayout(uint32_t width, uint32_t height) {
+    auto align = [](uint32_t value, uint32_t to) {return (value + to - 1) / to * to;};
+    ScanLayout l = {align(width * 4, 256), align((width + 15) / 16, 64), 0, 0};
+    l.marks = align(l.markRow * align((height + 3) / 4, 16), 4096);
+    l.bytes = l.marks + align(l.row * align(height, 16), 4096);
+    return l;
+}
+bool scanPossible() {return gScan.allow && gSpan.on && gDpu.mode == 3 && (gDpu.ctlMask & 3) == 3;}
+// Between two transfers: both pipes to the next picture, latched by their CTL's flush bit at the start that follows.
+void scanSelect() {
+    if (gScan.next == gScan.now) return;
+    if (!gScan.saved) {
+        for (unsigned i = 0; i < 2; ++i)
+            for (unsigned r = 0; r < 9; ++r) gScan.rows[i][r] = dpuRead(kScanPipes[i] + kScanRegisters[r]);
+        gScan.saved = true;
+    }
+    const ScanLayout l = scanLayout(gInner.width, gInner.height);
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t *old = gScan.rows[i];
+        const uint32_t tiled[9] = {(uint32_t)gScan.next + l.marks, (uint32_t)gScan.next, l.row, l.markRow, old[4] | 2U << 30, 0x03010002,
+            1U << 31 | 1U, 1U << 30, 0x87 | 3U << 18};
+        for (unsigned r = 0; r < 9; ++r) dpuWrite(kScanPipes[i] + kScanRegisters[r], gScan.next ? tiled[r] : old[r]);
+        dpuWrite(kCtlBase + i * kBlockStride + kCtlFlush, 1U << i);
+    }
+    gScan.now = gScan.next;
+}
+// SSPP_UBWC_ERROR_STATUS: latched, cleared by its top bit (sde_hw_sspp_clear_ubwc_error).
+void scanErrors() {
+    if (!gScan.now || zeta_panel_asleep()) return;
+    for (size_t pipe : kScanPipes) {
+        const uint32_t error = dpuRead(pipe + 0x138);
+        if (!error) continue;
+        if (gScan.errors++ < 8) IOLog("zeta-display: pipe %#lx compressed picture %#llx error %#x\n", pipe, gScan.now, error);
+        dpuWrite(pipe + 0x138, 1U << 31);
+    }
+}
 // One frame from memory to each command-mode panel (sde trigger_start), after the previous transfer is done.
 void dpuKick() {
-    if (gDpu.autorefresh || !gDpu.ctlMask) return;
+    if (gDpu.autorefresh || !gDpu.ctlMask || zeta_panel_asleep()) return;
     dpuIdle();
+    zeta_panel_between_frames();
+    scanSelect();
     const uint32_t done = ppDoneBits(gDpu.ctlMask);
     dpuWrite(kTopIntrClear, done);
     for (unsigned ctl = 0; ctl < kCtls; ++ctl) {
@@ -454,6 +537,7 @@ void dpuKick() {
     gDpu.pending = done;
     gDpu.lastStart = mach_absolute_time();
     gDpu.starts++;
+    if (zeta_panel_first_frame()) {dpuIdle(); zeta_panel_show();}
 }
 // Every 500 ms: INTF_1 underruns and tear events, and the DSI0 status words whenever they change (first 120 logs).
 void dpuHealth(bool force) {
@@ -524,9 +608,10 @@ void snapTake(Display &display) {
 }
 void snapSend() {
     static const char kHex[] = "0123456789abcdef";
-    char text[2 * 120 + 1];
-    for (size_t budget = 24 * 1024; gSnap.sent < gSnap.length && budget >= 2 * 120 + 32;) {
-        const size_t count = gSnap.length - gSnap.sent < 120 ? gSnap.length - gSnap.sent : 120;
+    enum : size_t {kBytes = 104};   // a log line is cut at 255 characters: with 120 the newline was lost from offset 100000 on
+    char text[2 * kBytes + 1];
+    for (size_t budget = 24 * 1024; gSnap.sent < gSnap.length && budget >= 2 * kBytes + 32;) {
+        const size_t count = gSnap.length - gSnap.sent < kBytes ? gSnap.length - gSnap.sent : kBytes;
         for (size_t i = 0; i < count; ++i) {
             text[2 * i] = kHex[gSnap.data[gSnap.sent + i] >> 4];
             text[2 * i + 1] = kHex[gSnap.data[gSnap.sent + i] & 15];
@@ -542,6 +627,16 @@ void snapSend() {
     }
 }
 void finishGpuSwap(IOService *self, int status);
+// A picture of the screen is taken from the scanout's rows, which a direct picture never reaches: the plugin copies the surface on the
+// screen there once, through the same offer, and the display goes on showing the image.
+void scanCopy() {
+    if (gScan.copying || gInner.gpuRequest || !gHandoff || !gScan.memory || !&native_gop_direct) return;
+    native_gop_direct = 0;
+    if (!native_gop_gpu_offer(gHandoff, gInner.object, gScan.memory, gScan.stride, gInner.width, gInner.height)) return;
+    gScan.copying = true;
+    gScan.begun = mach_absolute_time();
+}
+void dLight(OSObject *, IOTimerEventSource *);
 void dpuWatchFired(OSObject *, IOTimerEventSource *timer) {
     const bool full = !(gDpu.ticks++ % 30);
     // A GPU copy that never reports (its client died with the frame: the accelerator's hand-off connection does not abandon it)
@@ -584,7 +679,10 @@ void dpuWatchFired(OSObject *, IOTimerEventSource *timer) {
         dpuDump(when);
         scanoutSample(when, gDisplays[0]);
     }
+    scanErrors();
+    if (gScan.copying && mach_absolute_time() - gScan.begun > 19200000ULL) gScan.copying = false;
     if (gSnap.length) snapSend();
+    else if (gSnap.wanted && gScan.now) scanCopy();
     else if (gSnap.wanted) {gSnap.wanted = false; snapTake(gInner);}
     else if (gSnap.taken < bootArg("zeta-snap") && gDpu.ticks >= 300 && !((gDpu.ticks - 300) % 60)) snapTake(gDisplays[0]);
     // The refresh frame, only when no present sent one in the last 400 ms (presents run on this work loop).
@@ -779,6 +877,7 @@ void kickOnce(IOService *self, Display *display) {
     }
     if (!request) return;
     if (!isValidated(display, request)) return stall(display, request, "not validated");
+    if (display == &gInner && gScan.copying) return;            // kicked again when the copy is done
     if (display == &gOuter) {
         display->transferred = true;
         if (display->presented++ < 2) IOLog("zeta-display: outer screen picture %u\n", display->presented);
@@ -795,6 +894,7 @@ void kickOnce(IOService *self, Display *display) {
             for (uint32_t x = 0; x < width; ++x) line[x] = 0xff000000U;
         }
         __asm__ volatile ("dsb sy" ::: "memory");
+        gScan.next = 0;
         dpuStart();
         display->transferred = true;
         finishTransfer(self, display, request);
@@ -810,6 +910,7 @@ void kickOnce(IOService *self, Display *display) {
     // (native_legacy_gpu_complete). A refused offer, or a failed copy, takes the CPU copy below for that swap.
     if (gHandoff && !display->gpuBypass && bootArg("zeta-opaque") != 1) {
         if (!prepareScanout()) return stall(display, request, "scanout busy");
+        if (&native_gop_direct) native_gop_direct = scanPossible();
         if (native_gop_gpu_offer(gHandoff, self, memory, stride, width, height)) {
             gGpu.offers++;
             if (gGpu.last && (!gGpu.gapMin || begun - gGpu.last < gGpu.gapMin)) gGpu.gapMin = begun - gGpu.last;
@@ -820,6 +921,7 @@ void kickOnce(IOService *self, Display *display) {
             gGpu.last = begun;
             display->gpuRequest = request;
             display->gpuBegun = begun;
+            kernel_debug(kTraceHandedOver, field<uint32_t>(request, kRequestSwapID), begun, 0, 0, 0);
             display->transferred = true;
             return;
         }
@@ -899,7 +1001,9 @@ void kickOnce(IOService *self, Display *display) {
     }
     gTiming.last = begun;
     gTiming.n++;
+    gScan.next = 0;
     dpuStart();
+    frameShown(field<uint32_t>(request, kRequestSwapID), begun);
     display->transferred = true;
     if (display->presented < 4 || display->presented % 600 == 0) {
         IOLog("zeta-display: presented swap %u (%ux%u, stride %llu), %u frames, %u starts\n",
@@ -932,6 +1036,12 @@ void kick(IOService *self) {
 // copy is scanned and retires the swap like the CPU copy; anything else copies the same swap on the CPU.
 void finishGpuSwap(IOService *self, int status) {
     Display *display = displayFor(self);
+    if (display == &gInner && gScan.copying) {
+        gScan.copying = false;
+        if (!status && gSnap.wanted) {gSnap.wanted = false; snapTake(gInner);}
+        kick(self);
+        return;
+    }
     const void *request = display ? display->gpuRequest : nullptr;
     if (!request) return;
     display->gpuRequest = nullptr;
@@ -945,7 +1055,20 @@ void finishGpuSwap(IOService *self, int status) {
     }
     gGpu.done++;
     timingAdd(gGpu.copy, gGpu.copyMax, mach_absolute_time() - display->gpuBegun);
+    gScan.next = gScan.offeredBytes >= scanLayout(display->width, display->height).bytes ? gScan.offered : 0;
+    gScan.offered = 0;
+    if (gScan.next) gScan.direct++; else gScan.copied++;
+    if (OSObject *surface = field<OSObject *>(request, kRequestSurfaces)) {
+        IOMemoryDescriptor *shown = gBind.memory(surface);
+        if (shown != gScan.memory) {
+            if (shown) shown->retain();
+            OSSafeReleaseNULL(gScan.memory);
+            gScan.memory = shown;
+        }
+        gScan.stride = gBind.rowBytes(surface);
+    }
     dpuStart();
+    frameShown(field<uint32_t>(request, kRequestSwapID), display->gpuBegun);
     if (display->presented < 4 || display->presented % 600 == 0)
         IOLog("zeta-display: GPU presented swap %u, %u frames\n", field<uint32_t>(request, kRequestSwapID), display->presented + 1);
     display->presented++;
@@ -963,6 +1086,18 @@ void armVsync(IOService *self, Display *display) {
     display->vsyncNext = mach_absolute_time() + display->vsyncInterval;
     display->vsyncTimer->wakeAtTime(display->vsyncNext);
 }
+// How much sooner the next tick should come, to fall together with the panel's own refresh: the tear check counts lines from
+// vdisplay (1892) on since the panel's last signal (INTF_1 +0x298, low half), one every so many 19.2 MHz ticks (+0x288). Two clocks that
+// run past each other show a picture twice, or two within one refresh, every few seconds. A quarter of the way each time.
+int64_t vsyncLate(const Display *display) {
+    if (!gDpu.ctlMask || zeta_panel_asleep() || zeta_panel_hz(0) != display->vsyncHz) return 0;
+    const size_t block = kIntfBase + kBlockStride;
+    const int64_t line = dpuRead(block + 0x298) & 0xffff, tick = dpuRead(block + 0x288) & 0x7ffff, period = (int64_t)display->vsyncInterval;
+    int64_t late = (line - 1892) * tick;
+    if (late < 0 || late > period + period / 4) return 0;       // no signal: the panels are starting or off
+    if (late > period / 2) late -= period;
+    return late / 4;
+}
 void vsyncFired(OSObject *owner, IOTimerEventSource *) {
     IOService *self = static_cast<IOService *>(owner);
     Display *display = displayFor(self);
@@ -970,9 +1105,10 @@ void vsyncFired(OSObject *owner, IOTimerEventSource *) {
     display->vsyncArmed = false;
     if (!display->vsyncTimer || !vsyncWanted(self)) return;
     const uint64_t now = mach_absolute_time();
+    kernel_debug(kTraceRefresh, now, 0, 0, 0, 0);
     gBind.vsyncNotify(self, now, mach_continuous_time(), display->vsyncInterval);
     if (display->vsyncSent++ == 0) IOLog("zeta-display: first vsync at %u Hz\n", display->vsyncHz);
-    display->vsyncNext += display->vsyncInterval;
+    display->vsyncNext += display->vsyncInterval - vsyncLate(display);
     if (display->vsyncNext <= now) display->vsyncNext = now + display->vsyncInterval;
     display->vsyncArmed = true;
     display->vsyncTimer->wakeAtTime(display->vsyncNext);
@@ -1028,10 +1164,16 @@ void dStop(IOService *self, IOService *provider) {
     original<void (*)(IOService *, IOService *)>(kStop)(self, provider);
     if (display) OSSafeReleaseNULL(display->mapping);
 }
+void reallyPowered(IOService *self, bool on) {
+    setField<uint32_t>(self, kControllerPowered, on);
+    setField<uint32_t>(self, kPanelPowered, on);
+}
 bool dStart(IOService *self, IOService *provider) {
     Display *display = displayFor(self);
     if (!display || !original<bool (*)(IOService *, IOService *)>(kStart)(self, provider)) return false;
     if (display->primary && display->mapping) announcePoweredByFirmware(self);
+    setField<uint8_t>(self, kSwitchesPower, 1);     // dPowerAction does it
+    reallyPowered(self, true);                      // the firmware left both panels on
     if (bootArg("offline-legacy-pm") != 1) return true;
     if (bootArg("offline-legacy-phase") != 4 || !display->mapping || !display->primary) {
         original<void (*)(IOService *, IOService *)>(kStop)(self, provider);
@@ -1059,6 +1201,8 @@ bool dStart(IOService *self, IOService *provider) {
         gDpu.watch = loop ? IOTimerEventSource::timerEventSource(self, &dpuWatchFired) : nullptr;
         if (gDpu.watch && loop->addEventSource(gDpu.watch) == kIOReturnSuccess) gDpu.watch->setTimeoutMS(500);
         else OSSafeReleaseNULL(gDpu.watch);
+        gDpu.light = loop ? IOTimerEventSource::timerEventSource(self, &dLight) : nullptr;
+        if (gDpu.light && loop->addEventSource(gDpu.light) != kIOReturnSuccess) OSSafeReleaseNULL(gDpu.light);
     }
     return true;
 }
@@ -1086,6 +1230,42 @@ IOReturn dSetPowerState(IOService *self, unsigned long ordinal, IOService *devic
     Display *display = displayFor(self);
     if (display && display->logicalPM && (ordinal > 1 || !display->mapping)) return kIOReturnUnsupported;
     return original<IOReturn (*)(IOService *, unsigned long, IOService *)>(kSetPowerState)(self, ordinal, device);
+}
+// Every request for a display state comes through here, on the work loop. "requested" is IOKit's power management (setPowerState with
+// a device); "powered" is iOS's own, IOMobileFramebufferRequestPowerChange, when the phone locks and wakes (set_power_state_gated).
+// The main display is both panels; the cover is the same glass and has nothing of its own to switch.
+int dPowerAction(IOService *self, StateRequest *request, bool wait) {
+    Display *display = displayFor(self);
+    const bool names = request && !request->skipPowered, on = names && request->powered;
+    if (names) IOLog("zeta-display: iOS turns the %s display %s (%u)\n", display && display != &gOuter ? "main" : "cover", on ? "on" : "off",
+                     request->powered);
+    if (names && display && display != &gOuter && display->mapping && gDpu.base && gDpu.mode == 3) {
+        if (!on) dpuIdle();
+        zeta_panel_power(on);
+        if (on && gDpu.light) gDpu.light->setTimeoutMS(300);   // where no new picture comes, the last one is shown
+    }
+    if (names && display) reallyPowered(self, on);
+    return original<int (*)(IOService *, StateRequest *, bool)>(kPowerAction)(self, request, wait);
+}
+// iOS sets the brightness here: IOMFBBrightnessLevel, nits in 16.16, on the main display for both panels. It goes out with the
+// next frame; where no picture is on its way, the light timer sends the present one again.
+IOReturn dSetProperties(IOService *self, OSObject *properties) {
+    OSDictionary *wanted = OSDynamicCast(OSDictionary, properties);
+    OSNumber *level = wanted ? OSDynamicCast(OSNumber, wanted->getObject("IOMFBBrightnessLevel")) : nullptr;
+    if (!level) return original<IOReturn (*)(IOService *, OSObject *)>(kSetProperties)(self, properties);
+    static unsigned said;
+    if (said < 20) {
+        said++;
+        IOLog("zeta-display: %s sets %u.%02u nits\n", self->getName(), level->unsigned32BitValue() >> 16,
+            (level->unsigned32BitValue() & 0xffff) * 100 >> 16);
+    }
+    zeta_panel_nits(level->unsigned32BitValue());
+    self->setProperty("IOMFBBrightnessLevel", level);
+    if (gDpu.light && zeta_panel_waiting()) gDpu.light->setTimeoutMS(12);
+    return kIOReturnSuccess;
+}
+void dLight(OSObject *, IOTimerEventSource *) {
+    if (gDpu.mode == 3 && zeta_panel_waiting()) dpuKick();
 }
 void dRegisterService(IOService *self, IOOptionBits options) {
     if (bootArg("offline-legacy-register") != 1) {
@@ -1141,6 +1321,17 @@ bool dStartHardware(IOService *self) {
     if (!display || bootArg("offline-legacy-gop") != 1) return false;
     self->setProperty("IOMFBUUID", display == &gOuter ? kOuterUUID : kInnerUUID);
     self->setProperty("primary", display == &gOuter ? 0 : 1, 32);
+    // The shortest time between two pictures, in 1/2^32 s: QuartzCore takes 60 Hz where a display does not say. The panels run
+    // at 90 Hz (DsiPanel.cpp panelRate), and sheng-vsync carries that rate.
+    if (display != &gOuter) {
+        const unsigned hz = bootArg("sheng-vsync");
+        OSDictionary *refresh = hz ? OSDictionary::withCapacity(1) : nullptr;
+        OSNumber *interval = hz ? OSNumber::withNumber((1ULL << 32) / hz, 64) : nullptr;
+        if (refresh && interval && refresh->setObject("displayMinRefreshInterval", interval))
+            self->setProperty("IOMFBDisplayRefresh", refresh);
+        OSSafeReleaseNULL(interval);
+        OSSafeReleaseNULL(refresh);
+    }
     if (display == &gOuter) {
         if (!gInner.mapping) return false;
         gInner.mapping->retain();       // only marks the screen as present, never written
@@ -1327,6 +1518,8 @@ bool bind() {
     set(kStop, &dStop);
     set(kNewUserClient, &dNewUserClient);
     set(kSetPowerState, &dSetPowerState);
+    set(kPowerAction, &dPowerAction);
+    set(kSetProperties, &dSetProperties);
     set(kRegisterService, &dRegisterService);
     set(kIsMainDisplay, &dIsMainDisplay);
     set(kGetDotPitch, &dGetDotPitch);
@@ -1356,6 +1549,13 @@ IOService *allocateDisplay(Display *slot) {
 }  // namespace
 // The command shell's "screen": one picture, taken and sent as above.
 extern "C" void zeta_screen_picture(void) {gSnap.wanted = true;}
+// From the GPU's user client, before the swap that shows it is completed (NativeAdrenoPublish.cpp); 0: the swap was copied.
+extern "C" void native_legacy_show_picture(uint64_t physical, uint64_t bytes) {gScan.offeredBytes = bytes; gScan.offered = physical;}
+// Shell: scan [on|off]. {allowed, on the screen now, shown directly, copied, errors}.
+extern "C" void zeta_scan(int set, uint64_t out[5]) {
+    if (set >= 0) gScan.allow = set != 0;
+    out[0] = gScan.allow; out[1] = gScan.now; out[2] = gScan.direct; out[3] = gScan.copied; out[4] = gScan.errors;
+}
 namespace {
 // The outer screen's node next to the inner one's, and the same original framebuffer class on it.
 void startOuter(IOService *parent, IORegistryEntry *tree) {
@@ -1488,3 +1688,18 @@ extern "C" void native_legacy_gpu_complete(void *object, int status) {
 }
 // The presenter checks its scanout against the console's geometry; zeta scans the spanned frame.
 extern "C" void native_gop_presenter_video(PE_Video *video) {spanVideo(*video);}
+
+// frames [n]: the last pictures: the time since the one before came, and from coming to being on the screen.
+extern "C" void zeta_shell_line(const char *, ...) __attribute__((format(printf, 1, 2)));
+extern "C" int zeta_frames_shell(unsigned wanted) {
+    const unsigned count = __atomic_load_n(&gFrameCount, __ATOMIC_ACQUIRE);
+    if (wanted >= kFrameLog) wanted = kFrameLog - 1;
+    if (wanted > count) wanted = count;
+    for (unsigned i = count - wanted; i != count; ++i) {
+        const FrameTimes f = gFrames[i % kFrameLog];
+        const uint64_t before = i ? gFrames[(i - 1) % kFrameLog].begun : f.begun;
+        zeta_shell_line("frame %u swap %u at %llu us, %llu after the last, shown in %llu", i, f.swap, f.begun * 10 / 192,
+            (f.begun - before) * 10 / 192, (f.shown - f.begun) * 10 / 192);
+    }
+    return 0;
+}

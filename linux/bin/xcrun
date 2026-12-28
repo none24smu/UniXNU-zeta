@@ -1,0 +1,22 @@
+#!/bin/bash
+sdk=iphoneos find= show=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -sdk|--sdk) sdk=$2; shift 2;;
+    -find|--find|-f) find=$2; shift 2;;
+    -verbose) shift;;
+    -show-sdk-path|--show-sdk-path) show=path; shift;;
+    -show-sdk-version|--show-sdk-version|-show-sdk-platform-version) show=version; shift;;
+    -show-sdk-platform-path|--show-sdk-platform-path) show=platform; shift;;
+    *) break;;
+  esac
+done
+case "$sdk" in *[mM]ac[oO][sS]*) path=$ZETA_SDK_MACOS; name=MacOSX;; *) path=$ZETA_SDK_IOS; name=iPhoneOS;; esac
+case "$sdk" in /*) path=$sdk;; esac
+case "$show" in
+  path) echo "$path"; exit;;
+  version) python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1]))["Version"])' "$path/SDKSettings.json"; exit;;
+  platform) echo "$(dirname "$path")/$name.platform"; exit;;
+esac
+[ -z "$find" ] || { command -v "$find"; exit; }
+exec "$@"

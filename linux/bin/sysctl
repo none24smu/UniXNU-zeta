@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$*" in
+  *memsize*) awk '/MemTotal/ {printf "%d\n", $2*1024}' /proc/meminfo;;
+  *cpu*) nproc;;
+  *) echo "sysctl $* is not known here" >&2; exit 1;;
+esac

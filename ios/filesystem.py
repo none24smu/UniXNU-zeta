@@ -15,6 +15,7 @@ import numpy as np
 BLOCK = 4096
 CACHE = 'System/Library/Caches/com.apple.dyld'
 SPARSE, RAW, SKIP = 0xed26ff3a, 0xcac1, 0xcac3
+LABEL, DATA = 24 << 30, (24 << 30)+(1 << 20)       # where package/ZetaFlash.cpp looks for the data disk, from the start of userdata
 
 
 def digest(path):
@@ -123,8 +124,9 @@ def mounted(tool, images, work):
 
 def build(recipe_path, images, mounts, work, output, partition):
     recipe, files = load(recipe_path)
-    store = partition-recipe['reserve']-recipe['regions'][1]['bytes']
-    if partition % BLOCK or store < recipe['regions'][0]['bytes']+(4 << 20): sys.exit('the userdata partition is too small')
+    system, data = recipe['regions']
+    if partition % BLOCK or partition-recipe['reserve']-DATA < data['bytes']: sys.exit('the userdata partition is too small')
+    if system['bytes']+(4 << 20) > LABEL: sys.exit('the system volumes do not fit in front of the data disk')
     print('checking the IPSW images', flush=True)
     with ThreadPoolExecutor(3) as pool:
         for name, found in zip(images, pool.map(digest, images.values())):
@@ -144,12 +146,18 @@ def build(recipe_path, images, mounts, work, output, partition):
     sources += blobs+[bytearray(t['blocks']*BLOCK) for t in recipe['trees']]+[files['literal']]
     starts = np.frombuffer(files['starts'], dtype='<u4').tolist(); runs = np.frombuffer(files['runs'], dtype='<u4').reshape(2, -1)
     print('writing', output.name, flush=True)
-    anchor = write(recipe, sources, starts, runs, output, partition, store)
-    if hashlib.sha256(anchor).hexdigest() != recipe['anchor']['sha256']: sys.exit('the data anchor is not the expected one')
-    output.with_name('data-anchor.img').write_bytes(anchor)
+    write(recipe, sources, starts, runs, output, partition)
 
 
-def write(recipe, sources, starts, runs, output, partition, store):
+def label(blocks):
+    """The block that tells the kernel where the data disk is and how long: struct Label in package/ZetaFlash.cpp. The file system
+    in the disk is smaller; iOS's own driver enlarges it after the first start."""
+    body = struct.pack('<8sIIQQ32s', b'ZFLASH01', 2, 0, DATA//BLOCK, blocks, bytes(32)); h = 14695981039346656037
+    for byte in body: h = (h ^ byte)*1099511628211 & (1 << 64)-1
+    return (body+struct.pack('<Q', h)).ljust(BLOCK, b'\0')
+
+
+def write(recipe, sources, starts, runs, output, partition):
     handles = {}
     def read(first, count):
         i = bisect.bisect_right(starts, first)-1; f = sources[i]
@@ -175,17 +183,14 @@ def write(recipe, sources, starts, runs, output, partition, store):
             else:
                 if len(jobs) > 48: jobs.pop(0).result()
                 jobs.append(pool.submit(leaves, table, 544+32*(a-first), memoryview(data)[(a-at)*BLOCK:(b-at)*BLOCK]))
-    # The data anchor: the data volume's own metadata blocks, which the kernel needs before it can reach the flash.
-    shift, pieces = recipe['anchor']['shift'], recipe['anchor']['pieces']; saved = {}
-    def keep(region, at, data):
-        for start, n, copied in pieces if region['name'] == 'data store' else ():
-            for page in range(max(start+shift, at), min(start+shift+n, at+len(data)//BLOCK)) if copied else ():
-                saved[page-shift] = data[(page-at)*BLOCK:(page-at+1)*BLOCK]
     first, count = (r.tolist() for r in runs); position = 0; chunks = 0; limit = (64 << 20)//BLOCK; zeros = memoryview(bytes(2048*BLOCK))
     temporary = output.with_suffix('.part')
     with temporary.open('wb') as out:
         out.write(bytes(28)); cursor = 0
-        for region, offset in zip(recipe['regions'], (0, store)):
+        for region, offset in zip(recipe['regions'], (0, DATA)):
+            if offset:
+                out.write(struct.pack('<HHII', SKIP, 0, LABEL//BLOCK-cursor, 12)); chunks += 2; cursor = LABEL//BLOCK+1
+                out.write(struct.pack('<HHII', RAW, 0, 1, 12+BLOCK)+label((partition-recipe['reserve']-DATA)//BLOCK))
             if offset//BLOCK > cursor: out.write(struct.pack('<HHII', SKIP, 0, offset//BLOCK-cursor, 12)); chunks += 1
             h = hashlib.sha256(); left = region['bytes']//BLOCK; cursor = offset//BLOCK+left
             pending = []; size = 0
@@ -206,7 +211,7 @@ def write(recipe, sources, starts, runs, output, partition, store):
                     continue
                 src -= 1
                 while n:
-                    k = min(n, 2048); b = read(src, k); h.update(b); keep(region, at, b); note(region, at, k, b); at += k; pending.append(b); size += k; src += k; n -= k
+                    k = min(n, 2048); b = read(src, k); h.update(b); note(region, at, k, b); at += k; pending.append(b); size += k; src += k; n -= k
                     if size >= limit: flush()
             flush()
             if h.hexdigest() != region['sha256']: sys.exit(f'{region["name"]}: the result is not the expected filesystem')
@@ -216,5 +221,3 @@ def write(recipe, sources, starts, runs, output, partition, store):
         out.seek(0); out.write(struct.pack('<IHHHHIIII', SPARSE, 1, 0, 28, 12, BLOCK, total, chunks, 0))
     for f in handles.values(): f.close()
     temporary.replace(output)
-    return bytes.fromhex(recipe['anchor']['header'])+b''.join(saved.get(p, bytes(BLOCK)) if copied else bytes(BLOCK)
-                                                              for start, n, copied in pieces for p in range(start, start+n))

@@ -1,0 +1,2 @@
+#!/bin/bash
+mkdir -p "$2"; if [ -d "$1" ]; then exec cp -RL "$1/." "$2/"; fi; exec cp "$1" "$2"

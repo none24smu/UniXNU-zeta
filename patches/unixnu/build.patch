@@ -1,0 +1,109 @@
+diff --git a/scripts/build-corecrypto-14.py b/scripts/build-corecrypto-14.py
+index f2ebcd7..f673fe5 100755
+--- a/scripts/build-corecrypto-14.py
++++ b/scripts/build-corecrypto-14.py
+@@ -110,6 +110,10 @@ sources = [resolve(objects[key]['fileRef']) for key in phase['files']
+ for source in sources:
+     if not source.is_file() or not source.resolve().is_relative_to(SOURCE.resolve()):
+         raise SystemExit(f'Missing or unexpected source path: {source}')
++if args.xnu_12377:
++    # SHA-256 with the processor's instructions, from the patched kernel tree (patches/xnu-12377, zeta-sha256.patch).
++    plain_sha256 = SOURCE / 'ccsha2/src/ccsha256_ltc_compress.c'
++    sources[sources.index(plain_sha256)] = ROOT / '.cache/xnu-12377.121.6-work/osfmk/corecrypto/zeta_sha256.c'
+ if apfs_kpis:
+     # These real wrappers are already in the pinned kernel sources phase;
+     # retain their public names at the final link instead of compiling twice.
+diff --git a/scripts/build-storage-12377.py b/scripts/build-storage-12377.py
+index f062643..7dbc495 100644
+--- a/scripts/build-storage-12377.py
++++ b/scripts/build-storage-12377.py
+@@ -35,6 +35,8 @@ with tempfile.TemporaryDirectory(prefix='unixnu-ufs-patch-') as temporary:
+     command = ['git', 'apply', '--unsafe-paths', '--directory', str(UFS)]
+     subprocess.run(command + [str(patch)], cwd=temporary, check=True)
+     subprocess.run(command + ['--reverse', '--check', str(patch)], cwd=temporary, check=True)
++    # The Surface Duo 2's SSD (kits/zeta/ZetaFlash.cpp, ZetaSsd.cpp) goes on top.
++    subprocess.run(command + [str(ROOT / 'patches/drivers/NativeUfs-zeta-ssd.patch')], cwd=temporary, check=True)
+ print('Storage 12377: complete SM8350 source patch verified', flush=True)
+ OBJ = ROOT / 'build/xnu-12377.121.6/ios-obj/DEVELOPMENT_ARM64_BCM2837'
+ record = json.loads((OBJ / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+@@ -66,12 +68,22 @@ driver = driver.replace(old, '''#if IOSTORAGE_NATIVE_ONLY
+ ''' + old[:-1] + '''
+ #endif
+     {''')
++def storage_text(name):
++    text = (SOURCE / (name + '.cpp')).read_text()
++    if name == 'IOGUIDPartitionScheme':
++        # Attribute 60 of a partition: read-only. The system partition has it.
++        old = '/* isWritable         */ media->isWritable(),'
++        assert text.count(old) == 1
++        text = text.replace(old, '/* isWritable         */ media->isWritable() && !(OSSwapLittleToHostInt64( partition->ent_attr ) >> 60 & 1),')
++    return text
++
++
+ patched = OUT / 'IOBlockStorageDriver.cpp'
+ patched.write_text(driver)
+ def exported_source(name):
+     source = SOURCE / (name + '.cpp')
+     text = source.read_text()
+-    adapted = storage_copy(source.name, text, compatibility)
++    adapted = storage_copy(source.name, storage_text(name), compatibility)
+     if adapted == text:
+         return source
+     target = OUT / source.name
+@@ -91,24 +103,8 @@ if ios27 not in ('0', '1'):
+ if ram_block not in ('0', '1'):
+     raise SystemExit('XNU_NATIVE_RAM_BLOCK must be 0 or 1')
+ if ram_block == '1':
+-    ram_source = ROOT / 'drivers/NativeRamBlock/NativeRamBlock.cpp'
+-    if ios27 == '1':
+-        # This source export, unlike the ordinary provider, refuses an absent,
+-        # stale or incomplete direct store rather than initializing it.
+-        import importlib.util
+-        exporter_path = ROOT / 'scripts/prepare-zeta-ios27-native-storage.py'
+-        spec = importlib.util.spec_from_file_location('ios27_store_export', exporter_path)
+-        exporter = importlib.util.module_from_spec(spec)
+-        spec.loader.exec_module(exporter)
+-        export_dir = OUT / 'ios27-resume-provider'
+-        if export_dir.exists():
+-            shutil.rmtree(export_dir)
+-        resume = exporter.export(ram_source.parent,
+-            'fb61d6c0ce13570d55e0019bb44c4fd56893d943b014f2903d6cf38affed0ab0',
+-            export_dir, ROOT / 'kits/zeta/NativeIos27DataStoreGuard.h')
+-        (OUT / 'ios27-resume-provider.json').write_text(json.dumps(resume, indent=2) + '\n')
+-        ram_source = Path(resume['output'])
+-    sources.append(ram_source)
++    # Data is a partition of the SSD, not a disk in memory with changed pages on the flash.
++    sources += [ROOT / 'kits/zeta/ZetaFlash.cpp', ROOT / 'kits/zeta/ZetaSsd.cpp']
+ verified = os.environ.get('XNU_NATIVE_UFS_VERIFIED_ROOT') == '1'
+ owner_root = os.environ.get('XNU_NATIVE_UFS_OWNER_ROOT', '0')
+ if owner_root not in ('0', '1') or (owner_root == '1' and not verified):
+@@ -159,7 +155,7 @@ def compile_one(source, record):
+             command.append(value)
+         index += 1
+     command += extra + ['-I', str(ROOT / 'build/storage-abi/include'), '-I', str(SOURCE),
+-                '-I', str(UFS),
++                '-I', str(UFS), '-I', str(ROOT / 'kits/zeta'),
+                 '-DNATIVE_UFS_SM8350=1', '-DIOSTORAGE_NATIVE_ONLY=1',
+                 '-DNATIVE_UFS_PROGRESS_OBSERVER=0',
+                 # The kernel has no ___chkstk_darwin; NativeRamBlock's store header check has an 8 KiB frame.
+@@ -210,6 +206,9 @@ def names(path, mode):
+ defined = set().union(*(names(p, '-U') for p in objects))
+ imports = set().union(*(names(p, '-u') for p in objects)) - defined
+ kernel = kernel_names(ROOT, object_directory=OBJ)
++# The SSD also uses the interrupt controller and the USB log, from archives that are built before this one.
++for other in ('platform-12377/ArmCpu/libArmCpu.a', 'native-legacy-display/libNativeLegacyDisplay.a'):
++    kernel |= names(ROOT / 'build' / other, '-U')
+ collisions = sorted(defined & kernel)
+ missing = sorted(imports - kernel - {'___dso_handle'})
+ report = {'source_revision': REVISION, 'objects': len(objects),
+--- a/scripts/build-platform-12377.py
++++ b/scripts/build-platform-12377.py
+@@ -21,7 +21,7 @@
+     patched = out / 'ArmCpu.cpp'
+     patched.write_bytes(source.read_bytes())
+     for patch_name in ('ArmCpu-arm64-assembly.patch', 'ArmCpu-12377-boot-interrupt.patch', 'ArmCpu-12377-smp-steps.patch',
+-                       'ArmCpu-12377-smp-delay.patch', 'ArmCpu-12377-smp-start.patch'):
++                       'ArmCpu-12377-smp-delay.patch', 'ArmCpu-12377-smp-start.patch', 'ArmCpu-zeta-all-cores.patch'):
+         driver_patch = ROOT / 'patches/drivers' / patch_name
+         subprocess.run(['git', 'apply', '--directory', str(out.relative_to(ROOT)), driver_patch], cwd=ROOT, check=True)
+     source = patched

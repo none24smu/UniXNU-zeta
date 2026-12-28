@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""glslc --target-env=ENV -O SOURCE -o OUTPUT, with the compiler behind it."""
+import os, sys
+
+words = [w for w in sys.argv[1:] if w != '-O']; env = next(w.split('=')[1] for w in words if w.startswith('--target-env='))
+output = words[words.index('-o')+1]; source = next(w for w in words if not w.startswith('-') and w != output)
+os.execvp('glslangValidator', ['glslangValidator', '--quiet', '-V', '--target-env', env, source, '-o', output])

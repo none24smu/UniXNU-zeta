@@ -1,0 +1,29 @@
+#!/bin/bash
+# Apple's compiler flags on swift.org's Linux build of the same compiler. For a program that runs here: the system's compiler.
+case "$(basename "$0")" in *++) name=clang++;; *) name=clang;; esac
+phone= words=()
+for word in "$@"; do
+  case "$word" in
+    -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang|-fapple-kext-vtable-verify|-Werror|-Werror=*|-ftmo-*|-fno-tmo-*|\
+    -ftyped-memory-operations|-fbounds-attributes*|-mno-implicit-sme) continue;;
+    -mios-version-min=*|-miphoneos-version-min=*|-ios_version_min*|-mkernel|*apple-ios*|arm64) phone=1;;
+  esac
+  words+=("$word")
+done
+if [ -z "$phone" ]; then
+  # A Mac's own SDK means nothing here.
+  set -- "${words[@]}"; words=(); while [ $# -gt 0 ]; do case "$1" in -isysroot) shift;; *) words+=("$1");; esac; shift; done
+  exec "/usr/bin/$name" "${words[@]}"
+fi
+# Programs that run inside iOS: nothing special, and LLVM's linker, which reads the SDK's lists of library functions.
+if [ -n "${ZETA_USERLAND:-}" ]; then
+  link=(--ld-path="$ZETA_TOOLS/bin/ld64.lld" -mlinker-version=1230)
+  # The graphics library keeps the older kind of list of names to look up, which phone/package.py shortens.
+  case " $* " in *" -shared "*|*" -dynamiclib "*) link+=(-Wl,-no_fixup_chains);; *) link+=(-Wl,-fixup_chains);; esac
+  case " $* " in *" -c "*|*" -E "*|*" -S "*|*" --version "*|*" -print"*) link=();; esac
+  exec "$ZETA_TOOLS/swift/usr/bin/$name" "${link[@]}" "$@"
+fi
+target=(-target arm64-apple-ios26.0); case " $* " in *" -target "*) target=();; esac
+extra=(); [ $name = clang++ ] && extra=(-fno-use-cxa-atexit)
+exec "$ZETA_TOOLS/swift/usr/bin/$name" -include "$ZETA_LINUX/include/xnu-compat.h" "${target[@]}" -mllvm -disable-atexit-based-global-dtor-lowering \
+  --ld-path="$ZETA_TOOLS/bin/ld64" -w "${extra[@]}" "${words[@]}"

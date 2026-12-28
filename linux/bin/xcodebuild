@@ -1,0 +1,14 @@
+#!/bin/bash
+# The kernel build uses one Xcode project: libdispatch's libfirehose_kernel, a single source file.
+set -e
+for word in "$@"; do case "$word" in FAKEROOT_DIR=*|XNU_SOURCE=*|OBJROOT=*) export "${word?}";; esac; done
+case "$*" in *libfirehose_kernel*) ;; *) echo "there is no Xcode here: $*" >&2; exit 1;; esac
+project=$(dirname "$3"); framework=$FAKEROOT_DIR/System/Library/Frameworks/Kernel.framework; local=$FAKEROOT_DIR/usr/local
+mkdir -p "$OBJROOT" "$local/lib/kernel"
+clang -target arm64-apple-ios26.0 -isysroot "$ZETA_SDK_IOS" -c -Os -mkernel -nostdlib -fno-builtin -ffreestanding -std=gnu11 -fblocks -nostdinc \
+  -DKERNEL=1 -DPRIVATE=1 -DKERNEL_PRIVATE=1 -D__DARWIN_64_BIT_INO_T=1 -DOS_FIREHOSE_SPI=1 -DOS_VOUCHER_ACTIVITY_SPI_TYPES=1 -DDISPATCH_USE_DTRACE=0 \
+  -DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1 -DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 \
+  -I"$project/src" -I"$project/src/firehose" -I"$project" -I"$local/include/firehose" -I"$local/include/os" -I"$framework/PrivateHeaders" \
+  -I"$framework/Headers" -I"$XNU_SOURCE/libkern/firehose" -I"$local/include" -I"$local/include/kernel" -I"$ZETA_SDK_IOS/usr/include" \
+  -I"$XNU_SOURCE/EXTERNAL_HEADERS" "$project/src/firehose/firehose_buffer.c" -o "$OBJROOT/firehose_buffer.o"
+rm -f "$local/lib/kernel/libfirehose_kernel.a"; ar rcs "$local/lib/kernel/libfirehose_kernel.a" "$OBJROOT/firehose_buffer.o"

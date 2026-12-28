@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Build the iOS 27 boot image for the Surface Duo 2.
 
-  ./build.py compile           the kernel, graphics plugin and shell, compiled by GitHub in your fork
+  ./build.py compile           the kernel, graphics plugin and shell (--github: compiled by GitHub in your fork instead)
   ./build.py kdk FILE          unpack Apple's Kernel Debug Kit
-  ./build.py ipsw FILE         take the three system images out of the IPSW and decrypt them
+  ./build.py sdk FILE          take the iOS and macOS SDKs out of Xcode's .xip
+  ./build.py ipsw FILE         take the three system images and Apple's kernel out of the IPSW and decrypt them
   ./build.py ios               the iOS filesystem and data files       -> out/userdata.img, out/phone/
   ./build.py firmware DUMP     the UEFI firmware, with the Qualcomm drivers from your phone's partition dump -> out/uefi.bin
   ./build.py finish            link the KDK extensions into it and seal it     -> out/kernel.macho
@@ -15,13 +16,14 @@
 
 Inputs live in inputs/ (never committed); README.md says where each comes from.
 """
-import argparse, gzip, hashlib, json, lzma, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, time, uuid, zipfile
+import argparse, gzip, hashlib, json, lzma, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, time, uuid, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT/'ios'), str(ROOT/'phone')]
-import files, filesystem, fixups, usb
+import files, filesystem, fixups, sandbox, usb
 IN, OUT, SCRIPTS = ROOT/'inputs', ROOT/'out', ROOT/'scripts'
 KERNEL = 'mach.development.bcm2837.unstripped.noctf'
 SOURCES = {
@@ -43,6 +45,8 @@ KEXT_ROOTS = ['com.apple.filesystems.apfs', 'com.apple.driver.AppleMobileFileInt
               'com.apple.security.sandbox', 'com.apple.iokit.IOMobileGraphicsFamily', 'com.apple.iokit.IOSurface',
               'com.apple.iokit.IOHIDFamily']
 BOOT_LIMIT, ARGS_LIMIT, ADT_LIMIT = 128 << 20, 1023, 64 << 20
+KERNELCACHE = 'kernelcache.release.v6x-pandia'
+APPLE_TREE = 'Firmware/all_flash/DeviceTree.v68ap.im4p'
 OS_VOLUME_UUID = 'BB2A2AC6-95A4-4278-81D6-590531DCFABF'
 
 
@@ -80,6 +84,30 @@ def pins(): return json.loads((ROOT/'image/pins.json').read_text())
 
 
 def compile_(args):
+    """Compiles on this computer, with the tools linux/setup.sh builds first. The parts write their logs to out/compile/."""
+    if args.github: return compile_on_github(args)
+    need(IN/'kdk-path', 'run ./build.py kdk first'); unixnu = source('UniXNU'); logs = OUT/'compile'; logs.mkdir(parents=True, exist_ok=True)
+    for name in ('iPhoneOS', 'MacOSX'): need(IN/f'sdk/{name}.sdk/usr/include', 'run ./build.py sdk')
+    def step(name, *command):
+        print(f'{name}: compiling, see out/compile/{name}.log', flush=True); start = time.time()
+        with (logs/f'{name}.log').open('w') as log: code = subprocess.run(['bash', *map(str, command)], stdout=log, stderr=subprocess.STDOUT).returncode
+        if code: sys.exit(f'{name}: failed, the end of out/compile/{name}.log says\n'+(logs/f'{name}.log').read_text(errors='replace')[-2000:])
+        print(f'{name}: done in {(time.time()-start)/60:.0f} minutes', flush=True)
+    with tempfile.TemporaryDirectory(dir=IN) as scratch:
+        work = Path(scratch); tools = ROOT/'linux'
+        step('tools', tools/'setup.sh'); step('kernel', tools/'kernel.sh', unixnu, work/'kernel'/KERNEL)
+        step('shell', tools/'userland.sh', 'shell', work/'shell'); step('graphics', tools/'userland.sh', 'gpu', work/'gpu-userland', unixnu)
+        collect(work)
+
+
+def collect(work):
+    """work/kernel, work/shell and work/gpu-userland -> inputs/kernel and inputs/userland"""
+    run(sys.executable, ROOT/'phone/package.py', '--shell', work/'shell', '--plugin', work/'gpu-userland', '--output', work/'userland')
+    for name in ('kernel', 'userland'): shutil.rmtree(IN/name, ignore_errors=True); (work/name).replace(IN/name)
+    print('inputs/kernel and inputs/userland are ready')
+
+
+def compile_on_github(args):
     """Runs the Kernel and Userland workflows in your fork, waits for them and downloads the results. No binaries are published
     here, because the kernel contains Apple's corecrypto, whose licence lets you build it but not pass it on."""
     gh = lambda *w: run('gh', *w).decode()
@@ -110,32 +138,56 @@ def compile_(args):
     with tempfile.TemporaryDirectory(dir=IN) as scratch:
         work = Path(scratch); gh('run', 'download', found['kernel'], '-R', repo, '-n', 'kernel', '-D', work/'kernel')
         for name in ('gpu-userland', 'shell'): gh('run', 'download', found['userland'], '-R', repo, '-n', name, '-D', work/name)
-        run(sys.executable, ROOT/'phone/package.py', '--shell', work/'shell', '--plugin', work/'gpu-userland', '--output', work/'userland')
-        for name in ('kernel', 'userland'): shutil.rmtree(IN/name, ignore_errors=True); (work/name).replace(IN/name)
-    print('inputs/kernel and inputs/userland are ready')
+        collect(work)
+
+
+def unpack_pbzx(stream, folder, *patterns):
+    """The matching files of a pbzx-compressed cpio archive, Apple's package format, into folder."""
+    unpack = subprocess.Popen(['cpio', '-idm', '--quiet', *patterns], cwd=folder, stdin=subprocess.PIPE)
+    expand = lambda b: lzma.decompress(b) if b[:6] == b'\xfd7zXZ\0' else b
+    if stream.read(4) != b'pbzx': sys.exit('not the expected package')
+    stream.read(8); more = True
+    with ThreadPoolExecutor(8) as pool:
+        while more:
+            chunks = []
+            while len(chunks) < 16 and (more := len(head := stream.read(16)) == 16): chunks.append(stream.read(struct.unpack('>QQ', head)[1]))
+            for data in pool.map(expand, chunks): unpack.stdin.write(data)
+    unpack.stdin.close()
+    if unpack.wait(): sys.exit('unpacking the package failed')
 
 
 def kdk(args):
     """Kernel_Debug_Kit_26.5.2_build_25F84.dmg: a disk image with a package with a pbzx-compressed cpio archive in it."""
     if (IN/'KDK').exists(): sys.exit('inputs/KDK is already there')
+    IN.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=IN) as scratch:
         work = Path(scratch); new = work/'root'; new.mkdir()
         run('7z', 'x', '-y', f'-o{work}', args.file.resolve(), '*/KernelDebugKit.pkg', ok=(0, 1, 2))
         run('7z', 'x', '-y', f'-o{work}', next(work.glob('*/KernelDebugKit.pkg')), 'KDK.pkg/Payload')
-        unpack = subprocess.Popen(['cpio', '-idm', '--quiet', './System/Library/Extensions/*', './System/Library/Kernels/kernel.development.vmapple'],
-                                  cwd=new, stdin=subprocess.PIPE)
-        expand = lambda b: lzma.decompress(b) if b[:6] == b'\xfd7zXZ\0' else b
-        with (work/'KDK.pkg/Payload').open('rb') as f, ThreadPoolExecutor(8) as pool:
-            if f.read(4) != b'pbzx': sys.exit('not the expected package')
-            f.read(8); more = True
-            while more:
-                chunks = []
-                while len(chunks) < 16 and (more := len(head := f.read(16)) == 16): chunks.append(f.read(struct.unpack('>QQ', head)[1]))
-                for data in pool.map(expand, chunks): unpack.stdin.write(data)
-        unpack.stdin.close()
-        if unpack.wait(): sys.exit('unpacking the package failed')
+        with (work/'KDK.pkg/Payload').open('rb') as f:
+            unpack_pbzx(f, new, './System/Library/Extensions/*', './System/Library/Kernels/kernel.development.vmapple')
         new.replace(IN/'KDK')
+    (IN/'kdk-path').write_text(f'{args.file.resolve()}\n')
     print('inputs/KDK is ready')
+
+
+def sdk(args):
+    """Xcode's .xip: an xar archive whose member "Content" is a pbzx-compressed cpio archive. Only the two SDKs are taken out."""
+    IN.mkdir(exist_ok=True); place = lambda name: f'Xcode.app/Contents/Developer/Platforms/{name}.platform/Developer/SDKs/{name}.sdk'
+    with tempfile.TemporaryDirectory(dir=IN) as scratch:
+        work = Path(scratch)
+        with args.file.open('rb') as f:
+            magic, header, _, packed = struct.unpack('>4sHHQ', f.read(16)); f.seek(header)
+            if magic != b'xar!': sys.exit(f'{args.file.name} is not a .xip')
+            listing = ElementTree.fromstring(zlib.decompress(f.read(packed)))
+            at = next(e.findtext('data/offset') for e in listing.iter('file') if e.findtext('name') == 'Content')
+            f.seek(header+packed+int(at)); unpack_pbzx(f, work, *(f'*{place(name)}/*' for name in ('iPhoneOS', 'MacOSX')))
+        for name in ('iPhoneOS', 'MacOSX'):
+            if not (work/place(name)/'usr/include').exists(): sys.exit(f'{args.file.name} holds no {name} SDK')
+            target = IN/f'sdk/{name}.sdk'; target.parent.mkdir(exist_ok=True)
+            if target.is_symlink(): target.unlink()
+            shutil.rmtree(target, ignore_errors=True); (work/place(name)).replace(target)
+    print('inputs/sdk is ready')
 
 
 def ipsw_file():
@@ -155,6 +207,12 @@ def ipsw(args):
                 # Apple serves the key for each image; the ipsw tool asks for it.
                 (IN/'decrypted').mkdir(exist_ok=True); run('ipsw', 'fw', 'aea', part, '-o', IN/'decrypted'); part.unlink(); (IN/'decrypted'/part.stem).replace(target)
             else: part.replace(target)
+        # Apple's own kernel holds the sandbox profiles of iOS; nothing else of it is used.
+        with tempfile.TemporaryDirectory(dir=IN) as scratch:
+            work = Path(scratch); archive.extract(KERNELCACHE, work); run('ipsw', 'kernel', 'dec', work/KERNELCACHE, '-o', work/'out')
+            next((work/'out').rglob(KERNELCACHE+'.decompressed')).replace(IN/'kernelcache')
+            # The iPhone Duo's device tree: how iOS is to handle its screens' brightness.
+            archive.extract(APPLE_TREE, work); run('ipsw', 'img4', 'im4p', 'extract', work/APPLE_TREE, '-o', IN/'apple-device-tree')
     (IN/'ipsw-path').write_text(f'{path}\n')
 
 
@@ -239,9 +297,8 @@ def finish(args):
         '--crypto-source', crypto, '--output', prelink, log=work/'prelink.log')
     run(py, SCRIPTS/'patch-appleimage4.py', prelink/'kernel.macho', log=work/'appleimage4.log')
     run(py, SCRIPTS/'patch-amfi.py', prelink/'kernel.macho', log=work/'amfi.log')
-    run(py, SCRIPTS/'patch-zeta-kernel-probe.py', prelink/'kernel.macho', '--output', done, '--stage', 'arm-init',
-        '--reset-after', '_load_init_program', '--in', '_bsdinit_task', '--guard-early-faults', '--allow-interrupts',
-        '--allow-vm-faults', '--allow-user-exceptions', '--poll-native-usb', '--log-faults', '--fault-guards-only', log=work/'guards.log')
+    run(py, SCRIPTS/'patch-sandbox.py', prelink/'kernel.macho', log=work/'sandbox.log')
+    shutil.copyfile(prelink/'kernel.macho', done)
     run(py, unixnu/'scripts/seal-source-crypto-kernel.py', '--static-if-defaults', done, log=work/'seal.log')
     print(f'out/kernel.macho {sha(done.read_bytes())}')
 
@@ -251,14 +308,23 @@ def device_tree(output):
     seed = IN/'chip-id'
     if not seed.exists():
         seed.write_text(os.urandom(8).hex()+'\n'); seed.chmod(0o600)
+    phone = IN/'phone-serial'       # its battery packs' day of making is in there (make-zeta-adt.py); without a phone at hand, another day
+    if not phone.exists():
+        found = re.search(r'serialno:\s*([0-9A-Z]+)', fastboot(None, 'getvar', 'serialno') if len(subprocess.run(['fastboot', 'devices'],
+                          capture_output=True, text=True).stdout.splitlines()) == 1 else '')
+        if found: phone.write_text(found[1]+'\n')
     table = need(OUT/'text-fixups.bin', 'run ./build.py ios')
     want = pins()['compatibility_table']
     if sha(table.read_bytes()) != want: sys.exit('out/text-fixups.bin is not the table this build uses, run ./build.py ios')
+    profiles = OUT/'sandbox-profiles.bin'
+    sandbox.build(need(IN/'kernelcache', 'run ./build.py ipsw FILE'), IN/'KDK/System/Library/Extensions/Sandbox.kext/Contents/MacOS/Sandbox',
+                  profiles, pins()['sandbox_profiles'])
     run(sys.executable, SCRIPTS/'make-zeta-ios27-adt.py', '--output', output, '--dram-size', '0x200000000',
-        '--owned-memory-size', '0x140000000', '--unique-chip-id', seed.read_text().strip(), '--chip-id', '8350',
-        '--root-match-volume-uuid', OS_VOLUME_UUID, '--packed-data-ramdisk', '--persistent-data',
+        '--owned-memory-size', '0x160000000', '--unique-chip-id', seed.read_text().strip(),
+        '--phone-serial', phone.read_text().strip() if phone.exists() else '', '--chip-id', '8160',
+        '--root-match-volume-uuid', OS_VOLUME_UUID, '--persistent-data',
         '--trust-cache', '--csr-config', '0x2', '--gpu-firmware', need(IN/'gpu-firmware', 'a660_gmu.bin, a660_sqe.fw, a660_zap.elf'),
-        '--ios27-text-fixups', table)
+        '--ios27-text-fixups', table, '--sandbox-profiles', profiles, '--apple-device-tree', need(IN/'apple-device-tree', 'run ./build.py ipsw FILE'))
     if output.stat().st_size >= ADT_LIMIT: sys.exit('device tree is larger than the firmware reads')
 
 
@@ -302,8 +368,7 @@ def assemble(name, boot_args, macho, firmware, tree, trust):
     if len(boot_args) > ARGS_LIMIT: sys.exit(f'boot arguments are {len(boot_args)} bytes, the limit is {ARGS_LIMIT}')
     toml = OUT/'unixnu.toml'; toml.write_text((ROOT/'image/unixnu.toml.in').read_text().replace('@ARGS@', boot_args))
     members = {'Payloads/kernel.macho': macho, 'Payloads/kernel.macho.adt': tree,
-               'Payloads/kernel.macho.trustcache': trust,
-               'Payloads/scratch-data.img': need(OUT/'data-anchor.img', 'run ./build.py ios'), 'unixnu.toml': toml}
+               'Payloads/kernel.macho.trustcache': trust, 'unixnu.toml': toml}
     payload = OUT/'payload.img'; payload.unlink(missing_ok=True)
     os.environ.update(SOURCE_DATE_EPOCH='1766102400', TZ='UTC')
     with payload.open('wb') as f: f.truncate(124 << 20)
@@ -383,10 +448,10 @@ def wake(args): usb.wake(need(OUT/'log', 'run ./build.py log in another terminal
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 commands = parser.add_subparsers(dest='command', required=True)
-for name in ('compile', 'kdk', 'ipsw', 'ios', 'firmware', 'finish', 'image', 'boot', 'log', 'install', 'wake'):
+for name in ('compile', 'kdk', 'sdk', 'ipsw', 'ios', 'firmware', 'finish', 'image', 'boot', 'log', 'install', 'wake'):
     p = commands.add_parser(name)
-    if name == 'compile': p.add_argument('--repo', help='default: the repository this folder was cloned from'); p.add_argument('--ref', default='ios-27.1-24A94425')
-    if name in ('kdk', 'ipsw'): p.add_argument('file', type=Path)
+    if name == 'compile': p.add_argument('--github', action='store_true'); p.add_argument('--repo', help='with --github; default: the repository this folder was cloned from'); p.add_argument('--ref', default='ios-27.1-24A94425')
+    if name in ('kdk', 'sdk', 'ipsw'): p.add_argument('file', type=Path)
     if name == 'firmware': p.add_argument('dump', type=Path, help='folder with xbl_b.img and the other files in proprietary-files.txt')
     if name == 'ios': p.add_argument('--userdata-bytes', type=lambda v: int(v, 0), help='size of the userdata partition, if the phone is not connected')
     if name in ('ios', 'boot', 'log', 'install'): p.add_argument('--serial', help='needed when several phones are connected')

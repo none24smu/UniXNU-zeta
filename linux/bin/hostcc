@@ -1,0 +1,9 @@
+#!/bin/bash
+# The compiler for the programs XNU builds for itself.
+words=()
+while [ $# -gt 0 ]; do
+  case "$1" in -isysroot|-arch) shift;; -mmacosx-version-min=*|-mmacos-version-min=*|-Werror|-Werror=*) ;; *) words+=("$1");; esac; shift
+done
+library=(-lstdc++); case " ${words[*]} " in *" -c "*|*" -E "*|*" -S "*) library=();; esac
+exec /usr/bin/clang -include "$ZETA_LINUX/include/host.h" -I"$ZETA_LINUX/include" -I"$ZETA_TOOLS/include" -w \
+  -Wno-error=implicit-function-declaration "${words[@]}" "${library[@]}"

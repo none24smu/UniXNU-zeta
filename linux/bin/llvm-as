@@ -1,0 +1,3 @@
+#!/bin/bash
+# llvm-as -o OUTPUT SOURCE: the compiler reads this text as well, and is new enough for it.
+exec "$ZETA_TOOLS/swift/usr/bin/clang" -w -x ir -c -emit-llvm "${@:3}" -o "$2"

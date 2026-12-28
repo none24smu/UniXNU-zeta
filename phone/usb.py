@@ -55,8 +55,9 @@ def settle(capture):
     shell = module('zeta-shell').Shell(capture, 15); home = '/private/var/mobile/Library'
     remote = f'{home}/Preferences/com.apple.springboard.plist'; there = shell.stat(remote)
     settings = plistlib.loads(shell.get(remote)) if there else {}
-    # the search button of the iPhone Duo's side column; and a screen that stays on while the phone has no working power button
-    settings.update(SBHomeScreenShowsSearchButton=True, SBDontLockEver=True, SBDontDimOrLockOnAC=True, SBDisableAutoDim=True)
+    settings['SBHomeScreenShowsSearchButton'] = True   # the search button of the iPhone Duo's side column
+    # Older builds had no working power button and no light control, and kept the screen on with these.
+    for old in ('SBDontLockEver', 'SBDontDimOrLockOnAC', 'SBDisableAutoDim'): settings.pop(old, None)
     shell.put(plistlib.dumps(settings, fmt=plistlib.FMT_BINARY), remote)
     if not there: shell.run(f'chown {remote} 501 501', quiet=True); shell.run(f'chmod {remote} 0600', quiet=True)
     if plistlib.loads(shell.get(remote)) != settings: sys.exit(f'{remote}: did not read back')

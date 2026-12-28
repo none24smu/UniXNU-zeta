@@ -33,12 +33,13 @@ def drop_absent(data):
     """Take the optional names no library is named for out of the driver's bind list, and sign its pages again. Mesa's tables name
     thousands of Vulkan functions a driver may leave out. iOS looks each of them up in every loaded library (5 to 8 seconds on the
     Duo, in every program that draws) only to store the zero that is in the file already."""
-    b = bytearray(data); segments = []; at = 32
+    b = bytearray(data); segments = []; at = 32; q = 0
     for _ in range(struct.unpack_from('<I', b, 16)[0]):
         kind, size = struct.unpack_from('<II', b, at)
         if kind == 0x19: segments.append(struct.unpack_from('<Q', b, at+40)[0])     # file offset
         if kind & 0x7fffffff == 0x22: q, length = struct.unpack_from('<II', b, at+16)
         at += size
+    if not q: raise SystemExit('libvulkan_freedreno.dylib: linked without the older kind of name list (-no_fixup_chains)')
     start, end = q, q+length
     def number():
         nonlocal q

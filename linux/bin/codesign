@@ -1,0 +1,2 @@
+#!/bin/sh
+exec python3 "$ZETA_LINUX/codesign.py" "$@"

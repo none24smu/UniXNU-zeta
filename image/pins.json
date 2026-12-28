@@ -1,5 +1,6 @@
 {
- "compatibility_table": "4834d695948e8574614232adc2377c80c502aa295f582ef193205803f97e9b82",
+ "compatibility_table": "832af3c5b77713a41ef7e70835d70fb03068152fdff546af0c258e5ab7010556",
+ "sandbox_profiles": "6d2938b561531738f11c879b9e5bf3eab5cccdebd0fdea574b396251165b2209",
  "images": {
   "main": "043-78069-414.dmg.aea",
   "system": "043-79240-442.dmg.aea",

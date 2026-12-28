@@ -48,24 +48,9 @@ def trees(prefix):
     return found
 
 
-def anchor(path, store):
-    """The anchor image is a header, then pages of the data volume; pages holding file contents are left out as zeroes."""
-    data = path.read_bytes(); count, = struct.unpack_from('<I', data, 24); head = 32+16*count; at = head; pieces = []
-    with store.open('rb') as f:
-        shift = 1+(struct.unpack_from('<Q', f.read(24), 16)[0]+32767)//32768      # its header and bitmap
-        for i in range(count):
-            start, n = (v//BLOCK for v in struct.unpack_from('<QQ', data, 32+16*i))
-            for page in range(start, start+n):
-                f.seek((page+shift)*BLOCK); want = data[at:at+BLOCK]; at += BLOCK; copied = f.read(BLOCK) == want
-                if not copied and any(want): raise SystemExit('the anchor does not belong to this data store')
-                if pieces and pieces[-1][0]+pieces[-1][1] == page and pieces[-1][2] == copied: pieces[-1][1] += 1
-                else: pieces.append([page, 1, copied])
-    return dict(sha256=hashlib.sha256(data).hexdigest(), header=data[:head].hex(), shift=shift, pieces=pieces)
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for n in ('main', 'system', 'app', 'main-mount', 'system-mount', 'cache', 'forks', 'fork-root', 'prefix', 'store', 'anchor', 'output'):
+    for n in ('main', 'system', 'app', 'main-mount', 'system-mount', 'cache', 'forks', 'fork-root', 'prefix', 'data', 'output'):
         p.add_argument('--'+n, type=Path, required=True)
     p.add_argument('--work', type=Path, required=True); p.add_argument('--cache-overlay', type=Path); p.add_argument('--reserve', type=int, default=6144 << 20)
     a = p.parse_args(); files = {}
@@ -112,7 +97,7 @@ def main():
             try: return stored(a.work, path, f'{volume}:{relative}') if path.stat().st_size > 1 << 20 else hashes(path)
             except OSError as error: last = error
         raise last
-    big = [a.main, a.system, a.app, *(pick(n) for n in names), a.prefix, a.store]
+    big = [a.main, a.system, a.app, *(pick(n) for n in names), a.prefix, a.data]
     with ThreadPoolExecutor(6) as pool: parts = list(pool.map(lambda x: stored(a.work, x, str(x).replace(':', '_')), big))
     target = np.concatenate(parts[-2:]); parts = parts[:-2]
     print('big files hashed', flush=True)
@@ -155,15 +140,15 @@ def main():
     files['runs'] = np.stack([moved, r[:, 1]]).astype('<u4').tobytes(); files['starts'] = newstart[:-1].astype('<u4').tobytes()
     files['files'] = '\n'.join(f'{paths[k-fixed][0]}:{paths[k-fixed][2]}' for k in keep if fixed <= k < fixed+len(paths)).encode()
     data = bytearray()
-    with a.prefix.open('rb') as f, a.store.open('rb') as g:
+    with a.prefix.open('rb') as f, a.data.open('rb') as g:
         for b in literal.tolist():
             h, q = (f, b) if b < prefix_blocks else (g, b-prefix_blocks); h.seek(q*BLOCK); data += h.read(BLOCK)
     files['literal'] = bytes(data)
-    with ThreadPoolExecutor(5) as pool2: sums = dict(zip((a.main, a.system, a.app, a.prefix, a.store), pool2.map(digest, (a.main, a.system, a.app, a.prefix, a.store))))
+    with ThreadPoolExecutor(5) as pool2: sums = dict(zip((a.main, a.system, a.app, a.prefix, a.data), pool2.map(digest, (a.main, a.system, a.app, a.prefix, a.data))))
     recipe = dict(ipsw='iPhone19,4 27.1 24A94425', reserve=a.reserve,
                   images={n: dict(sha256=sums[getattr(a, n)], bytes=getattr(a, n).stat().st_size) for n in ('main', 'system', 'app')},
-                  regions=[dict(name=n, bytes=q.stat().st_size, sha256=sums[q]) for n, q in (('system volumes', a.prefix), ('data store', a.store))],
-                  cache=[m for m, _ in made], forks=forks, trees=hashed, anchor=anchor(a.anchor, a.store))
+                  regions=[dict(name=n, bytes=q.stat().st_size, sha256=sums[q]) for n, q in (('system volumes', a.prefix), ('data volume', a.data))],
+                  cache=[m for m, _ in made], forks=forks, trees=hashed)
     files['recipe.json'] = json.dumps(recipe, indent=1).encode()
     with tarfile.open(a.output, 'w:xz', preset=9) as tar:
         for n, b in sorted(files.items()):

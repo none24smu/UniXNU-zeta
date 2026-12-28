@@ -1,0 +1,4 @@
+#!/bin/bash
+# GNU install has no -S (safe copy).
+words=(); for word in "$@"; do [ "$word" = -S ] || words+=("$word"); done
+exec /usr/bin/install "${words[@]}"

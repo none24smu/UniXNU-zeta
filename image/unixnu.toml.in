@@ -9,7 +9,6 @@ id = "xnu"
 title = "iOS 27 on Surface Duo 2"
 type = "xnu"
 path = "Payloads/kernel.macho"
-initrd = "Payloads/scratch-data.img"
 args = "@ARGS@"
 [[entry]]
 id = "log"

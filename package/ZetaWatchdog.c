@@ -9,6 +9,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
+#include "ZetaScm.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -42,6 +43,7 @@ watchdog_thread(void *parameter, wait_result_t result)
 	(void)result;
 	for (;;) {
 		watchdog_call(WATCHDOG_PET, 0, NULL);
+		zeta_scm_report();
 		IOSleep(5000);
 	}
 }

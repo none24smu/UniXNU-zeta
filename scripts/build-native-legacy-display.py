@@ -168,13 +168,35 @@ else:
 # ZetaWatchdog.c pets the hypervisor's watchdog the firmware started (zeta_shell_start calls it first). Without it the phone resets.
 compile_unit(ROOT / 'kits/zeta/ZetaWatchdog.c', OUT / 'ZetaWatchdog.o', 'ZetaWatchdog', bsd_extra, base=c_command, cwd=c_record['directory'])
 shell_objects.append(str(OUT / 'ZetaWatchdog.o'))
+# ZetaLlcc.c sets up the system cache every part of the chip shares (zeta_shell_start and the GPU's start call it).
+compile_unit(ROOT / 'kits/zeta/ZetaLlcc.c', OUT / 'ZetaLlcc.o', 'ZetaLlcc', bsd_extra, base=c_command, cwd=c_record['directory'])
+shell_objects.append(str(OUT / 'ZetaLlcc.o'))
+# ZetaScm.c makes the calls to TrustZone, one at a time (the audio DSP's and the GPU's start).
+compile_unit(ROOT / 'kits/zeta/ZetaScm.c', OUT / 'ZetaScm.o', 'ZetaScm', bsd_extra, base=c_command, cwd=c_record['directory'])
+shell_objects.append(str(OUT / 'ZetaScm.o'))
+# ZetaProfile.c is the shell's `cpu sample`: what every core runs, with the call stacks.
+compile_unit(ROOT / 'kits/zeta/ZetaProfile.c', OUT / 'ZetaProfile.o', 'ZetaProfile', bsd_extra, base=c_command, cwd=c_record['directory'])
+shell_objects.append(str(OUT / 'ZetaProfile.o'))
+# ZetaPanic.c keeps a panic's message on the flash for the next start, and restarts or turns off the phone (zeta_shell_start).
+compile_unit(ROOT / 'kits/zeta/ZetaPanic.c', OUT / 'ZetaPanic.o', 'ZetaPanic', bsd_extra, base=c_command, cwd=c_record['directory'])
+shell_objects.append(str(OUT / 'ZetaPanic.o'))
+# ZetaSmc.cpp: AppleSMC as iOS's battery and thermal services ask it. ZetaSandbox.c: iOS's sandbox profiles (scripts/patch-sandbox.py connects it).
+compile_unit(ROOT / 'kits/zeta/ZetaSmc.cpp', OUT / 'ZetaSmc.o', 'ZetaSmc')
+# ZetaPmu.cpp: AppleDialogSPMIPMU, the flags that iOS keeps in an iPhone's power chip.
+compile_unit(ROOT / 'kits/zeta/ZetaPmu.cpp', OUT / 'ZetaPmu.o', 'ZetaPmu')
+shell_objects.append(str(OUT / 'ZetaPmu.o'))
+compile_unit(ROOT / 'kits/zeta/ZetaSandbox.c', OUT / 'ZetaSandbox.o', 'ZetaSandbox', bsd_extra, base=c_command, cwd=c_record['directory'])
+# ZetaBacklight.cpp: AppleARMBacklight, through which iOS finds the panels' brightness.
+compile_unit(ROOT / 'kits/zeta/ZetaBacklight.cpp', OUT / 'ZetaBacklight.o', 'ZetaBacklight')
+shell_objects += [str(OUT / 'ZetaSmc.o'), str(OUT / 'ZetaBacklight.o'), str(OUT / 'ZetaSandbox.o')]
 # NetworkStack.cpp lets configd say that the I/O Registry is quiet (zeta_hardware_start calls it). iOS stays at the logo without it.
 compile_unit(ROOT / 'kits/zeta/NetworkStack.cpp', OUT / 'NetworkStack.o', 'NetworkStack')
 shell_objects.append(str(OUT / 'NetworkStack.o'))
 WIFI = ROOT / 'kits/zeta/wifi'
 wifi_objects, wifi_ok = [], True
 for unit in ('hakios.wifi_pcie.c', 'hakios.radio_pcie.c', 'hakios.lx_pcie.c', 'hakios.qmi.c', 'hakios.sta.c',
-             'hakios.apple80211.c', 'hakios.net.c', 'zeta_wifi_glue.c', 'hakios.wlan.cpp', 'zeta_wifi_node.cpp'):
+             'hakios.apple80211.c', 'hakios.nan.c', 'hakios.net.c', 'zeta_wifi_glue.c', 'hakios.wlan.cpp', 'zeta_wifi_node.cpp',
+             *(['zeta_wifi_bench.c'] if (WIFI / 'zeta_wifi_bench.c').is_file() else [])):         # tests only
     name = 'wifi-' + unit.rsplit('.', 1)[0].replace('.', '_')
     obj = OUT / (name + '.o')
     if unit.endswith('.cpp'):
@@ -188,6 +210,7 @@ for unit in ('hakios.wifi_pcie.c', 'hakios.radio_pcie.c', 'hakios.lx_pcie.c', 'h
         wifi_ok = False
         print('zeta wifi: NOT compiled ' + unit + ':\n  ' + '\n  '.join(
             [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line]))
+if not wifi_ok: raise SystemExit('the Wi-Fi driver does not compile (above)')
 if wifi_ok:
     ath11k_build = OUT / 'ath11k-build'
     result = subprocess.run(['bash', str(ROOT / 'scripts/mk-ath11k.sh')], cwd=ROOT, capture_output=True, text=True, timeout=3600,
@@ -198,14 +221,14 @@ if wifi_ok:
         wifi_objects.append(str(ath11k_build / 'out/ath11k.o'))
         print('zeta wifi: ath11k.o linked in: ' + result.stdout.strip().splitlines()[-1])
     else:
-        print('zeta wifi: ath11k.o NOT built (radio starts, the driver stays a stub):\n' + (result.stdout + result.stderr)[-3000:])
+        raise SystemExit('ath11k.o does not compile:\n' + (result.stdout + result.stderr)[-3000:])
     shell_objects += wifi_objects
     print('zeta wifi: %d objects' % len(wifi_objects))
-    # QCA6490 Bluetooth (kits/zeta/bt: ouou12138/hackios-venus venus_bluetooth.c re-pinned to the Duo's SE13, VenusBluetooth.cpp, and
-    # zeta_bt_glue.c onto the Wi-Fi kit's firmware reader and rail votes): only with the Wi-Fi kit, all or none.
+    # QCA6490 Bluetooth (kits/zeta/bt: ouou12138/hackios-venus venus_bluetooth.c re-pinned to the Duo's SE13, VenusBluetooth.cpp, zeta_bt_glue.c
+    # onto the Wi-Fi kit's firmware reader and rail votes, and bt_front.c with Centauri.cpp, the transport iOS 27 expects in an iPhone Duo): only with the Wi-Fi kit, all or none.
     BT = ROOT / 'kits/zeta/bt'
     bt_objects = []
-    for unit in ('venus_bluetooth.c', 'zeta_bt_glue.c', 'VenusBluetooth.cpp'):
+    for unit in ('venus_bluetooth.c', 'bt_front.c', 'zeta_bt_glue.c', 'VenusBluetooth.cpp', 'Centauri.cpp'):
         name = 'bt-' + unit.rsplit('.', 1)[0]
         obj = OUT / (name + '.o')
         if unit.endswith('.cpp'):
@@ -216,8 +239,7 @@ if wifi_ok:
         if not ok:
             print('zeta bt: NOT compiled ' + unit + ':\n  ' + '\n  '.join(
                 [line for line in (OUT / (name + '.log')).read_text(errors='replace').splitlines() if 'error' in line]))
-            bt_objects = None
-            break
+            raise SystemExit('the Bluetooth driver does not compile (above)')
         bt_objects.append(str(obj))
     if bt_objects:
         shell_objects += bt_objects

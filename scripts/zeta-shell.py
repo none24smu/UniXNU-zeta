@@ -93,6 +93,38 @@ class Shell:
                         return int(status) if status.lstrip('-').isdigit() else status, lines
         raise SystemExit(f'no reply to "{text[:60]}" within {timeout or self.timeout} s (is zeta-shell running? try "echo hi")')
 
+    def run_all(self, texts):
+        """Send several commands at once; every one must answer 0."""
+        with (self.capture / '.kernel-shell.lock').open('a') as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            first, self.next_id = self.next_id, self.next_id + len(texts)
+            send, deadline = self.capture / 'send', time.monotonic() + 5
+            while send.exists():
+                if time.monotonic() > deadline:
+                    raise SystemExit(f'{send} was not taken; is capture-usb-log.py still running for this boot?')
+                time.sleep(.005)
+            position = self.log.stat().st_size
+            staging = self.capture / f'.send-{first}'
+            staging.write_bytes(b'\n' + b''.join(f'{first + i} {t}\n'.encode() for i, t in enumerate(texts)))
+            os.replace(staging, send)
+            missing, pending, deadline = set(range(first, self.next_id)), b'', time.monotonic() + self.timeout
+            with self.log.open('rb') as log:
+                log.seek(position)
+                while missing:
+                    data = log.read()
+                    if not data:
+                        if time.monotonic() > deadline:
+                            raise SystemExit(f'{len(missing)} of {len(texts)} commands got no reply, the first: {texts[min(missing) - first][:60]}')
+                        time.sleep(.005)
+                        continue
+                    pending += data
+                    for m in re.finditer(rb'@z(\d+)\.(-?\d+)\r?\n', pending):
+                        if int(m[1]) in missing:
+                            missing.discard(int(m[1]))
+                            if int(m[2]):
+                                raise SystemExit(f'{texts[int(m[1]) - first][:60]}: error {int(m[2])}')
+                    pending = pending[-64:]
+
     def get(self, remote):
         status, lines = self.run(f'get {remote}', quiet=True, timeout=max(self.timeout, 120))
         if status:
@@ -107,7 +139,7 @@ class Shell:
         status, lines = self.run(f'stat {remote}', quiet=True)
         if status or not lines:
             return None
-        fields = lines[-1].split()
+        fields = lines[0].split()
         return {'mode': fields[0][1:], 'uid': fields[1], 'gid': fields[2], 'size': int(fields[3])}
 
     def put(self, data, remote):
@@ -116,7 +148,14 @@ class Shell:
             status, lines = self.run(f'rm {remote}', quiet=True)
             if status:
                 raise SystemExit(f'put {remote}: ' + ' '.join(lines))
-        for offset in range(0, max(len(data), 1), 2048):
+        # A kernel with a large receive buffer takes many pieces at once: only the last one's reply is awaited, and a lost piece shows
+        # as a wrong checksum of the replies' count.
+        room = re.search(r'room (\d+)', ' '.join(self.run('uptime', quiet=True)[1])) if len(data) > 8192 else None
+        window = int(room[1]) // 4096 if room else 1
+        offsets = range(0, max(len(data), 1), 2048)
+        for first in range(0, len(offsets) if window > 1 else 0, window):
+            self.run_all([f'put {remote} {o} {base64.b64encode(data[o:o + 2048]).decode()}' for o in offsets[first:first + window]])
+        for offset in offsets if window == 1 else ():
             chunk = base64.b64encode(data[offset:offset + 2048]).decode()
             status, lines = self.run(f'put {remote} {offset} {chunk}', quiet=True)
             if status:
@@ -146,13 +185,18 @@ class Shell:
             if not begin or not re.search(rb'zsnap %s end' % begin[1], data[begin.end():]):
                 continue
             width, height, length = map(int, begin.groups()[1:])
-            runs, arrived = bytearray(length), 0
-            for part in re.finditer(rb'zsnap %s (\d+) ([0-9a-f]+)' % begin[1], data[begin.end():]):
-                chunk = bytes.fromhex(part[2].decode())
-                runs[int(part[1]):int(part[1]) + len(chunk)] = chunk
-                arrived += len(chunk)
-            if arrived != length:
-                raise SystemExit(f'only {arrived} of {length} bytes of the picture arrived, try again')
+            runs, arrived = bytearray(length), bytearray(length)
+            parts = [(int(part[1]), part[2]) for part in re.finditer(rb'zsnap %s (\d+) ([0-9a-f]+)' % begin[1], data[begin.end():])]
+            starts = sorted({offset for offset, _ in parts} | {length})
+            following = dict(zip(starts, starts[1:]))
+            for offset, text in parts:
+                # The kernel's log may lose a line's newline; what follows can look like hex, so a part ends where the next one starts.
+                size = min(len(text) // 2, following.get(offset, length) - offset)
+                if size > 0:
+                    runs[offset:offset + size] = bytes.fromhex(text[:2 * size].decode())
+                    arrived[offset:offset + size] = b'\1' * size
+            if sum(arrived) != length:
+                raise SystemExit(f'only {sum(arrived)} of {length} bytes of the picture arrived, try again')
             pixels = b''.join(bytes([v]) * n for n, v in zip(runs[::2], runs[1::2]))
             colour = [bytes([(v >> 5) * 255 // 7, (v >> 2 & 7) * 255 // 7, (v & 3) * 85]) for v in range(256)]
             return width, height, b''.join(colour[v] for v in pixels)

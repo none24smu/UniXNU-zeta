@@ -249,6 +249,9 @@ link_thread(void *parameter, wait_result_t result)
 			link_show("deadman");
 			link_log_write();
 			IOSleep(500);
+			extern void (*zeta_before_reset)(void);
+			if (zeta_before_reset) { zeta_before_reset(); }
+			x0 = 0x84000009;
 			__asm__ volatile ("smc #0" : "+r" (x0) :: "x1", "x2", "x3", "memory");
 		}
 		IOSleep(100);

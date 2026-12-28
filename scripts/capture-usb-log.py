@@ -217,7 +217,7 @@ def capture(args):
                     command = request.read_bytes()
                     request.unlink()
                     # The port is non-blocking: retry until the whole command is out.
-                    written, deadline = 0, time.monotonic() + 2
+                    written, deadline = 0, time.monotonic() + 10
                     while written < len(command) and time.monotonic() < deadline:
                         try:
                             written += os.write(fd, command[written:])
@@ -239,6 +239,10 @@ def capture(args):
                     if not handoff_seen and b'DARWINBOOT: inputs validated; exiting boot services' in recent:
                         event('kernel_handoff_logged')
                         handoff_seen = True
+                    # The phone has no clock that knows the date (package/ZetaClock.inc): it gets the computer's.
+                    if native_kernel and b'zeta-shell: ready' in recent and not (output / 'send').exists():
+                        (output / 'send').write_bytes(b'date %d\n' % (time.time() + 1))
+                        recent = b''
                     recent = recent[-256:]
                     if not args.quiet:
                         sys.stdout.buffer.write(data)

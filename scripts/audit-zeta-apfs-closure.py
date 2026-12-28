@@ -32,6 +32,11 @@ V = sibling("zeta_apfs_layout_reader", "audit-zeta-apfs-vtables.py")
 ROOT = "com.apple.filesystems.apfs"
 REPLACEMENTS = {"com.apple.iokit.IOStorageFamily": "native_source_IOStorageFamily",
                 "com.apple.kec.corecrypto": "native_source_corecrypto"}
+# Families the port drivers (IOAccessoryManager, AppleHPM) name for a class or a function or two that this phone has no hardware for.
+# The native kernel defines exactly those names (kits/zeta/ZetaPort.cpp), so neither the families nor what they need are loaded.
+STAND_INS = {name: "native_source_stand_in" for name in (
+    "com.apple.driver.AppleOnboardSerial", "com.apple.iokit.IOSerialFamily", "com.apple.driver.AppleSMC",
+    "com.apple.iokit.IODisplayPortFamily", "com.apple.iokit.IOThunderboltFamily")}
 
 
 # OSKext orders a pre-release stage below the release: d (development) < a < b < fc < none.
@@ -89,6 +94,9 @@ def closure(index, root=ROOT):
             A.require(row["executable"] is not None, f"missing executable for declared provider {name}")
             row.update(provider_kind="actual_kdk_executable", executable_loaded=True)
         nodes[name] = row
+        if name in STAND_INS:
+            row.update(provider_kind=STAND_INS[name], executable_loaded=False, dependencies_not_followed=True)
+            continue
         for dependency, minimum in row["dependencies"].items():
             A.require(isinstance(dependency, str) and isinstance(minimum, str), "invalid OSBundleLibraries entry")
             if dependency in index:
@@ -233,7 +241,7 @@ def audit(native_path, extensions, root=ROOT):
     status = "incomplete_decode_or_coverage" if failures else "static_names_and_addresses_complete_only" if result["static_binding_complete"] else "unresolved_closure_bindings"
     return dict(schema="zeta-apfs-executable-closure-v1", analysis_only=True, decode_complete=complete,
                 root=root, native=dict(**native.identity, target_metadata=target_metadata(native_image)),
-                source_replacements=REPLACEMENTS, dependency_nodes=nodes, dependency_edges=edges,
+                source_replacements={**REPLACEMENTS, **STAND_INS}, dependency_nodes=nodes, dependency_edges=edges,
                 actual_kdk_executables=sorted(decoded), decoder_failures=failures,
                 module_reports=decoded, binding=result, status=status,
                 unique_import_names=len({i["name"] for report in decoded.values() for i in report["imports"]}),
@@ -243,7 +251,7 @@ def audit(native_path, extensions, root=ROOT):
                 loadable_plan=False,
                 limitations=["KDK module targets are original unrelocated addresses; this is not a loader/linker output.",
                              "Source replacements are indexed exactly once through the linked native kernel; no KDK IOStorage/corecrypto code is added.",
-                             "Actual KDK executable dependencies retain their implementations; no success/null stubs are introduced.",
+                             "Other KDK executable dependencies retain their implementations; the stand-ins are listed in source_replacements.",
                              "Symbol coverage does not establish private ABI, vtables, PAC, deployment-target compatibility, init ordering or root authentication."])
 
 

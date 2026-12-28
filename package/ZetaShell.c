@@ -11,6 +11,8 @@
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
 #include <sys/uio.h>
+#include <sys/uio_internal.h>
+#include <sys/xattr.h>
 #include <sys/fcntl.h>
 #include <sys/sysctl.h>
 #include <sys/signal.h>
@@ -74,7 +76,35 @@ extern int zeta_hid_power_key(void) __attribute__((weak_import));
 extern int zeta_adsp_shell(int argc, char **argv) __attribute__((weak_import));   /* ZetaAdsp.c */
 extern int zeta_hardware_shell(int argc, char **argv) __attribute__((weak_import)); /* ZetaHardware.c */
 extern void zeta_hardware_start(void) __attribute__((weak_import));
+extern void zeta_panel_brightness(unsigned level);   // DsiPanel.cpp
+extern unsigned zeta_panel_brightness_now(void);
+// ZetaBattery.c
+struct zeta_battery_state {
+	uint32_t size;
+	int32_t percent_hundredths, voltage_uv, current_ua, temperature_hundredths;
+	int32_t present, external, status;
+	int32_t charge_uah, full_uah, design_uah, cycles;
+	int32_t usb_type, usb_voltage_uv, usb_current_ua;
+};
+extern bool zeta_battery_last(struct zeta_battery_state *b);
+#define ZETA_BATTERY_PACKS 2
+struct zeta_battery_pack {
+    uint32_t size;
+    int32_t values[10];
+    uint32_t good, block_size;
+    uint8_t block[280];
+};
+extern bool zeta_battery_pack_last(unsigned index, struct zeta_battery_pack *pack);
+extern int64_t zeta_clock(int64_t set);   // CpuFreqProbe.cpp
+extern void native_touch_finger(int x, int y, int x2, int y2, unsigned ms) __attribute__((weak_import));   // TouchProbe.cpp
+extern int zeta_gpu_shell(int argc, char **argv) __attribute__((weak_import));   // GpuWatch.inc
+extern unsigned zeta_panel_hz(unsigned hz) __attribute__((weak_import));
+extern unsigned zeta_pace_policy(int policy) __attribute__((weak_import));
+extern const char *zeta_pace_state(void) __attribute__((weak_import));
+extern int zeta_wifi_try(const char *password) __attribute__((weak_import));     // wifi/hakios.apple80211.c
+extern void zeta_scan(int set, uint64_t out[5]) __attribute__((weak_import));
 extern void zeta_screen_picture(void) __attribute__((weak_import));   // NativeLegacyDisplay.cpp
+extern int zeta_frames_shell(unsigned count) __attribute__((weak_import));   // NativeLegacyDisplay.cpp
 extern int zeta_shell_ioreg(const char *root, unsigned depth) __attribute__((weak_import));
 extern int zeta_shell_props(const char *name, unsigned index) __attribute__((weak_import));
 // UniXNU ArmCpu (patches/drivers/ArmCpu-12377-smp-start.patch).
@@ -82,6 +112,11 @@ extern int armcpu_start_pending(unsigned id) __attribute__((weak_import));
 extern volatile uint32_t armcpu_smp_running __attribute__((weak_import));
 extern volatile uint32_t armcpu_quiesce_calls __attribute__((weak_import));
 extern volatile uint32_t armcpu_halt_calls __attribute__((weak_import));
+
+extern int zeta_cpu_sample(unsigned int ms, int pid, const char *touch);   // ZetaProfile.c
+extern int zeta_cpu_count(unsigned int ms, int user, const uint32_t *events, unsigned int number);
+extern int zeta_cpu_cache(int core, unsigned megabytes);
+extern int zeta_trace(unsigned int ms, unsigned int events, const char *filter, const char *path, const char *touch);
 
 static unsigned reply_id;
 
@@ -170,6 +205,22 @@ static int file_stat(const char *path, vfs_context_t context, int quiet_name) {
                          (unsigned long long)va.va_data_size, quiet_name ? base_name(path) : path);
     vnode_put(vp);
     return error;
+}
+
+/* The protection class a file or folder carries (vfs/kpi_vfs.c), 1 A, 2 B, 3 C, 4 D, 7 CX; a folder's 0 is none */
+extern int vn_getxattr(vnode_t, const char *, uio_t, size_t *, int, vfs_context_t);
+static void file_class(const char *path, vfs_context_t context) {
+    vnode_t vp = NULLVP;
+    if (vnode_lookup(path, 0, &vp, context)) return;
+    uint32_t value = 0;
+    char buffer[UIO_SIZEOF(1)] __attribute__((aligned(8)));
+    size_t length = 0;
+    uio_t uio = uio_createwithbuffer(1, 0, UIO_SYSSPACE, UIO_READ, buffer, sizeof(buffer));
+    int error = uio_addiov(uio, CAST_USER_ADDR_T(&value), sizeof(value));
+    if (!error) error = vn_getxattr(vp, "com.apple.system.protection-class", uio, &length, XATTR_NOSECURITY, context);
+    if (error) zeta_shell_line("protection class: none of its own (%d)", error);
+    else zeta_shell_line("protection class: %u", value);
+    vnode_put(vp);
 }
 
 static int list(const char *path, int detail) {
@@ -606,9 +657,17 @@ static int isa(void) {
 extern int zeta_usb_shell(int, char **) __attribute__((weak_import)); // ZetaUsbLink.c
 extern void zeta_usb_link_start(void) __attribute__((weak_import));
 extern void zeta_watchdog_start(void);                                  // ZetaWatchdog.c
+extern bool zeta_llcc_start(void);                                      // ZetaLlcc.c
+extern void zeta_panic_start(void);                                     // ZetaPanic.c
+extern bool zeta_sandbox_profile(const char *);                         // ZetaSandbox.c
+extern bool ZetaSmcStart(void);                                         // ZetaSmc.cpp
+extern bool ZetaBatteryStart(void);                                     // ZetaBatteryIo.cpp
+extern bool ZetaBacklightStart(void);                                   // ZetaBacklight.cpp
 // vfs_syscalls.c: writes every volume's changes out, waiting at most 5 s
 extern int sync_internal(void);
 static void reboot_to_bootloader(void) {
+    extern void (*zeta_before_reset)(void);
+    if (zeta_before_reset) zeta_before_reset();
     // PSCI SYSTEM_RESET; the firmware set the bootloader reason before handoff (as the console's ZETA:REBOOT-BOOTLOADER).
     register uint64_t x0 __asm__("x0") = 0x84000009;
     __asm__ volatile("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
@@ -631,6 +690,14 @@ static void help(void) {
         "phys <pa> [words] | mmio <pa> [words] | mmiow <pa> <value>",
         "spmi <sid> <addr> [n]      PMIC registers (SPMI observer channel)",
         "poke <pa> <value>          32-bit write without a read back",
+        "gpu [level <n>|auto]       where the GPU jobs' time goes, its speed",
+        "gpu rd <reg> [n] | gpu wr <reg> <value>   GPU registers, hexadecimal dword numbers",
+        "gpu sample <ms>            which parts of the GPU work, and on which command stream",
+        "gpu trace <ms> <reg>...    up to six GPU registers watched while it works, a line for each change",
+        "gpu actlr stock|old        the SMMU's translation prefetch",
+        "frames [n]                 the last n pictures: the time between them, and until each was on the screen",
+        "gpu reset | gpu hang       reset the GPU; stop it with a bad command and see it recover",
+        "gpu capture <n> | gpu stream [<word> <n>]   the command streams of the next jobs",
         "ioreg [name|class] [depth] I/O Registry service plane",
         "props <name|class> [index] properties of a registry entry",
         "smc <fid> [x1 x2 x3]       one firmware/hypervisor call (hvc! exists but resets the Duo 2)",
@@ -640,10 +707,20 @@ static void help(void) {
         "deadman <seconds>          return to the bootloader when USB is lost for that long (0 = off)",
         "sleep <ms>                 wait, for commands sent together",
         "cpu off|on <1..7>          power a core down or back up",
+        "cpu sample <ms> [pid]      what every core runs, each millisecond, with the call stacks",
+        "cpu count <ms> <user|all> <event>…  every core's hardware counters: cycles and up to six events (hexadecimal)",
+        "trace <ms> <events> <filter> <file>  XNU's event recorder into a file, e.g. trace 1000 300000 C0x31,S0x140,C0xa0 /private/var/root/t.trace",
         "smp [1..7]                 start one queued core | counts",
         "on <n> <command>           run a command on core n | regs: this core's timer registers",
         "isa                        guest CPU identification registers (read-only; on <n> isa)",
         "power                     queue a short virtual power-key press (lock/wake)",
+        "battery                   what the battery and USB give, what the phone uses",
+        "date [seconds]            the time of day, in seconds since 1970",
+        "bright [1..2047]          the panels' brightness",
+        "touch <x> <y> [x2 y2 [ms]] a finger, 0..32767 across the two screens",
+        "hz [60|90]                 how often the panels refresh",
+        "wifi try <password>        compare the next join's key with an invented password's",
+        "scan [on|off]              the display reads the GPU's picture itself, or gets a copy",
         "screen                     a picture of the screen, in the log (scripts/zeta-shell.py screen FILE.png)",
         "uptime | echo <text> | sync (files to storage) | reboot (to the bootloader)",
     };
@@ -665,7 +742,7 @@ static int run(char *text) {
     if (!strcmp(c, "help")) {help(); return 0;}
     if (!strcmp(c, "echo")) {zeta_shell_line("%s", argc > 1 ? argv[1] : ""); return 0;}
     if (!strcmp(c, "uptime")) {
-        zeta_shell_line("%llu s, received bytes dropped %llu", mach_absolute_time() / 19200000ULL, &unixnu_dwc3_received_dropped ? unixnu_dwc3_received_dropped : 0ULL);
+        zeta_shell_line("%llu s, received bytes dropped %llu, room 262144", mach_absolute_time() / 19200000ULL, &unixnu_dwc3_received_dropped ? unixnu_dwc3_received_dropped : 0ULL);
         return 0;
     }
     if (!strcmp(c,"power")) {
@@ -673,8 +750,41 @@ static int run(char *text) {
         if(status){zeta_shell_line(status==-2?"power key already queued":"power-key HID service unavailable");return status==-2?EBUSY:ENODEV;}
         zeta_shell_line("short power-key press queued; release follows after 100 ms");return 0;
     }
+    if (!strcmp(c, "pace")) {
+        if (!zeta_pace_policy) return ENOTSUP;
+        const unsigned was = zeta_pace_policy(argc < 2 ? -1 : !strcmp(argv[1], "load"));
+        zeta_shell_line("in use the processors run %s%s; %s", was ? "by load" : "at their top", argc < 2 ? "" : " until now", zeta_pace_state());
+        return 0;
+    }
+    if (!strcmp(c, "hz")) {
+        if (!zeta_panel_hz) return ENOTSUP;
+        const unsigned was = zeta_panel_hz(argc < 2 ? 0 : (unsigned)number(argv[1], &ok));
+        zeta_shell_line("the panels refresh %u times a second%s", was, argc < 2 ? "" : " until the next picture");
+        return 0;
+    }
+    if (!strcmp(c, "wifi")) {
+        if (argc < 3 || strcmp(argv[1], "try")) return EINVAL;
+        return zeta_wifi_try ? zeta_wifi_try(argv[2]) : ENOTSUP;
+    }
+    if (!strcmp(c, "scan")) {
+        if (!zeta_scan) return ENOTSUP;
+        uint64_t v[5];
+        zeta_scan(argc < 2 ? -1 : !strcmp(argv[1], "on"), v);
+        zeta_shell_line("the display reads the GPU's picture itself: %s; now %#llx, %llu pictures so, %llu copied, %llu errors", v[0] ? "on" : "off",
+            v[1], v[2], v[3], v[4]);
+        return 0;
+    }
     if (!strcmp(c, "screen")) {if (!zeta_screen_picture) return ENOTSUP; zeta_screen_picture(); return 0;}
+    if (!strcmp(c, "frames")) return zeta_frames_shell ? zeta_frames_shell(argc > 1 ? (unsigned)number(argv[1], &ok) : 60) : ENOTSUP;
+    if (!strcmp(c, "gpu")) return zeta_gpu_shell ? zeta_gpu_shell(argc, argv) : ENOTSUP;
     if (!strcmp(c, "ps")) return ps();
+    if (!strcmp(c, "touch") && (argc == 3 || argc >= 5)) {
+        if (!native_touch_finger) return ENOTSUP;
+        const int x = (int)number(argv[1], &ok), y = (int)number(argv[2], &ok);
+        if (argc == 3) native_touch_finger(x, y, x, y, 80);
+        else native_touch_finger(x, y, (int)number(argv[3], &ok), (int)number(argv[4], &ok), argc > 5 ? (unsigned)number(argv[5], &ok) : 300);
+        return 0;
+    }
     if (!strcmp(c, "kill") && argc >= 2) {
         const int pid = (int)number(argv[1], &ok);
         int ok2 = 1;
@@ -688,6 +798,7 @@ static int run(char *text) {
     if (!strcmp(c, "stat") && argc >= 2) {
         vfs_context_t context = vfs_context_create(NULL);
         const int error = file_stat(argv[1], context, 0);
+        file_class(argv[1], context);
         vfs_context_rele(context);
         return error;
     }
@@ -708,6 +819,7 @@ static int run(char *text) {
     }
     if (!strcmp(c, "chown") && argc >= 4) return set_owner_or_mode(argv[1], argv[2], argv[3], 0);
     if (!strcmp(c, "chmod") && argc >= 3) return set_owner_or_mode(argv[1], argv[2], NULL, 1);
+    if (!strcmp(c, "profile") && argc >= 2) return zeta_sandbox_profile(argv[1]) ? 0 : ENOENT;   // an iOS sandbox profile, until the next start
     if (!strcmp(c, "sysctl") && argc >= 2) return sysctl_command(argv[1], argc > 2 ? argv[2] : NULL);
     if ((!strcmp(c, "phys") || !strcmp(c, "mmio")) && argc >= 2) return memory(argv[1], argc > 2 ? argv[2] : NULL, c[0] == 'm');
     if (!strcmp(c, "mmiow") && argc >= 3) return mmio_write(argv[1], argv[2]);
@@ -741,9 +853,70 @@ static int run(char *text) {
         return zeta_usb_shell(argc, argv);
     }
     if (!strcmp(c, "sleep") && argc >= 2) {IOSleep((unsigned)number(argv[1], &ok)); return 0;}
+    if (!strcmp(c, "cpu") && argc >= 3 && !strcmp(argv[1], "sample")) {
+        const unsigned ms = (unsigned)number(argv[2], &ok);
+        const int pid = argc > 3 ? (int)number(argv[3], &ok) : -1;   // -1: every program, 0: the kernel's threads as well
+        return ok ? zeta_cpu_sample(ms, pid, argc > 4 ? argv[4] : NULL) : EINVAL;
+    }
+    if (!strcmp(c, "trace") && (argc == 5 || argc == 6)) {
+        const unsigned ms = (unsigned)number(argv[1], &ok), events = (unsigned)number(argv[2], &ok);
+        return ok ? zeta_trace(ms, events, argv[3], argv[4], argc > 5 ? argv[5] : NULL) : EINVAL;
+    }
+    if (!strcmp(c, "cpu") && argc >= 3 && !strcmp(argv[1], "cache")) {
+        const int core = (int)number(argv[2], &ok);
+        const unsigned megabytes = argc > 3 ? (unsigned)number(argv[3], &ok) : 16;
+        return ok ? zeta_cpu_cache(core, megabytes) : EINVAL;
+    }
+    if (!strcmp(c, "cpu") && argc >= 4 && argc <= 10 && !strcmp(argv[1], "count")) {
+        uint32_t events[6] = {0};
+        const unsigned ms = (unsigned)number(argv[2], &ok);
+        int good = ok;
+        for (int i = 4; i < argc; ++i) {
+            char text[12];
+            snprintf(text, sizeof text, "0x%s", argv[i]);
+            events[i - 4] = (uint32_t)number(text, &ok);
+            good = good && ok;
+        }
+        return good ? zeta_cpu_count(ms, !strcmp(argv[3], "user"), events, (unsigned)(argc - 4)) : EINVAL;
+    }
     if (!strcmp(c, "cpu") && argc >= 3) return cpu_command(argv[1], argv[2]);
     if (!strcmp(c, "on") && argc >= 3) return on_cpu(argc, argv);
     if (!strcmp(c, "smp")) return smp_command(argc, argv);
+    if (!strcmp(c, "battery")) {
+        struct zeta_battery_state b;
+        if (argc > 1) {  // battery packs: each pack's own gauge, with its block of telemetry
+            for (unsigned i = 0; i < ZETA_BATTERY_PACKS; i++) {
+                static struct zeta_battery_pack p;
+                char hex[2 * 64 + 1];
+                if (!zeta_battery_pack_last(i, &p)) {zeta_shell_line("pack %u: no report", i); continue;}
+                zeta_shell_line("pack %u: current %d, voltage %d, remaining %d, full %d, percent %d, temperature %d, status %d, design %d, present %d, cycles %d (good %#x)", i,
+                    p.values[0], p.values[1], p.values[2], p.values[3], p.values[4], p.values[5], p.values[6], p.values[7], p.values[8], p.values[9], p.good);
+                for (unsigned at = 0; at < p.block_size && at < sizeof(p.block); at += 64) {
+                    unsigned n = 0;
+                    for (; n < 64 && at + n < p.block_size && at + n < sizeof(p.block); n++) snprintf(hex + 2 * n, 3, "%02x", p.block[at + n]);
+                    zeta_shell_line("pack %u +%u %s", i, at, hex);
+                }
+            }
+            return 0;
+        }
+        if (!zeta_battery_last(&b)) {zeta_shell_line("battery: no report yet"); return EAGAIN;}
+        // The current is positive while the battery is charged (at 100 % it is 0): what the phone uses is what USB gives without that.
+        const long long own = (long long)b.voltage_uv / 1000 * (b.current_ua / 1000) / 1000, usb = (long long)b.usb_voltage_uv / 1000 * (b.usb_current_ua / 1000) / 1000;
+        zeta_shell_line("battery %d mV %d mA, usb %d mV %d mA, %d.%02d C, %d.%02d %%, used %lld mW", b.voltage_uv / 1000, b.current_ua / 1000, b.usb_voltage_uv / 1000, b.usb_current_ua / 1000,
+            b.temperature_hundredths / 100, b.temperature_hundredths % 100, b.percent_hundredths / 100, b.percent_hundredths % 100, usb - own);
+        return 0;
+    }
+    if (!strcmp(c, "date")) {
+        const int64_t set = argc > 1 ? (int64_t)number(argv[1], &ok) : 0;
+        zeta_shell_line("%lld s since 1970", (long long)zeta_clock(ok ? set : 0));
+        return 0;
+    }
+    if (!strcmp(c, "bright")) {
+        const unsigned level = argc > 1 ? (unsigned)number(argv[1], &ok) : 0;
+        if (argc > 1 && ok) zeta_panel_brightness(level);
+        zeta_shell_line("panels at %u of 2047", argc > 1 ? level : zeta_panel_brightness_now());
+        return 0;
+    }
     if (!strcmp(c, "regs")) return regs();
     if (!strcmp(c, "isa")) return isa();
     if (!strcmp(c, "sync")) {sync_internal(); return 0;}
@@ -762,7 +935,7 @@ static void shell_thread(void *parameter, wait_result_t result) {
     for (;;) {
         uint8_t chunk[256];
         const unsigned count = unixnu_dwc3_read(chunk, sizeof chunk);
-        if (!count) {IOSleep(20); continue;}
+        if (!count) {IOSleep(2); continue;}
         for (unsigned i = 0; i < count; ++i) {
             const char c = (char)chunk[i];
             if (c == '\r' || c == 0) continue;
@@ -812,6 +985,10 @@ static void wdog_pet_thread(void *parameter, wait_result_t result) {
 
 void zeta_shell_start(void) {
     zeta_watchdog_start();
+    zeta_llcc_start(); zeta_panic_start();
+    (void)ZetaSmcStart();
+    (void)ZetaBatteryStart();  // before the programs that ask for it once; its values come with the first reading
+    (void)ZetaBacklightStart();
     if (zeta_usb_link_start) zeta_usb_link_start(); // before the DSP, which takes the USB-C port over
     if (zeta_hardware_start) zeta_hardware_start(); // ADSP/battery and Wi-Fi by boot-arg, once the Data volume is up
     unsigned pet = 0;

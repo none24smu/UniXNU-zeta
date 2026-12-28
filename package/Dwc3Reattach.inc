@@ -43,3 +43,7 @@ int unixnu_dwc3_reattach(void (*between)(void))
     __atomic_store_n(&busy, false, __ATOMIC_RELEASE);
     return result;
 }
+
+// Called by every path that ends in PSCI SYSTEM_RESET, just before it: devices that write to memory by themselves are stopped (the
+// Wi-Fi driver sets it). May run with interrupts off: no locks, no sleep.
+void (*zeta_before_reset)(void);

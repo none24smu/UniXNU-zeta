@@ -8,6 +8,7 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <sys/mount.h>
+#include <sys/vnode.h>
 #include <pexpert/pexpert.h>
 
 // The original consolidated job cache takes precedence over LaunchDaemons.
@@ -16,7 +17,38 @@
 // diagnostic view when individual jobs are used.
 // This is opt-in; the normal graphics control retains its original cache/view.
 extern volatile int native_bindfs_boot_mount __attribute__((weak_import));
+// The part of the Preboot volume that an iPhone's restore makes for the one phone: the radio chip's firmware, which centaurid opens as
+// /private/preboot/<boot-manifest-hash>/usr/standalone/firmware/Centauri/ftab.bin. The volume itself is flashed read-only with the
+// system, so this comes from the data volume and is shown over it; the volume's own Cryptexes stay visible (union).
+static void zeta_preboot_firmware(proc_t p, uint64_t scratch) {
+ static const char source[]="/private/var/ngpu/preboot",point[]="/private/preboot";
+ vnode_t probe=NULLVP;
+ if(!&native_bindfs_boot_mount || vnode_lookup(source,0,&probe,vfs_context_current()))return;
+ vnode_put(probe);
+ struct mount_args request={.type=scratch+0x800,.path=scratch+0x820,
+   .flags=MNT_RDONLY|MNT_UNION,.data=scratch+0x900};
+ int error;int32_t result=0;
+ if(!(error=copyout("bindfs",request.type,7)) && !(error=copyout(point,request.path,sizeof(point))) &&
+    !(error=copyout(source,request.data,sizeof(source)))) {
+  native_bindfs_boot_mount=1;
+  error=mount(p,&request,&result);
+  native_bindfs_boot_mount=0;
+ }
+ int system=vnode_lookup("/private/preboot/Cryptexes/OS/System",0,&probe,vfs_context_current());
+ if(!system)vnode_put(probe);
+ printf("zeta-preboot: firmware folder mount %d, system still visible %d\n",error,system);
+}
+
+// The hardware that an iPhone's device tree has from the beginning: the radio chip (bt/Centauri.cpp), the Bluetooth node
+// (bt/VenusBluetooth.cpp) and the power chip (ZetaPmu.cpp).
+extern void centauri_chip(void) __attribute__((weak_import));
+extern void VenusBluetoothNode(void) __attribute__((weak_import));
+extern void ZetaPmuStart(void) __attribute__((weak_import));
 static int zeta_air_disk_jobs(proc_t p, uint64_t scratch) {
+ if(ZetaPmuStart)ZetaPmuStart();
+ if(centauri_chip)centauri_chip();
+ if(VenusBluetoothNode)VenusBluetoothNode();
+ zeta_preboot_firmware(p,scratch);
  int enabled=0;
  if(!PE_parse_boot_argn("zeta-air-probe",&enabled,sizeof(enabled)) || enabled!=1)return 0;
  if(!&native_bindfs_boot_mount)return ENOTSUP;
